@@ -1,0 +1,22 @@
+[package]
+name = "meeting-scribe-stt"
+version = "0.2.0"
+description = "On-device speech-to-text (sherpa-onnx + Whisper). Keeps the heavy native dependency out of the other crates."
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+meeting-scribe-core = { path = "../meeting-scribe-core" }
+hound = "3.5.1"
+sherpa-onnx = "2.0.4"
+thiserror = "2"
+sha2 = "0.10"
+ureq = "2"
+
+[dev-dependencies]
+tempfile = "3"
