@@ -107,6 +107,28 @@ impl Transcriber for FakeTranscriber {
     }
 }
 
+/// Says something different each time, and fails on its second run.
+struct Sequence(u32);
+
+impl Transcriber for Sequence {
+    fn transcribe(
+        &mut self,
+        _audio: &Path,
+        _progress: &mut dyn FnMut(Progress) -> bool,
+    ) -> Result<Vec<TranscriptSegment>, TranscribeError> {
+        self.0 += 1;
+        if self.0 == 2 {
+            return Err(TranscribeError::Model("no network".into()));
+        }
+        Ok(vec![TranscriptSegment {
+            start_ms: 0,
+            end_ms: 1_000,
+            text: format!("run {}", self.0),
+            lang: "pt".into(),
+        }])
+    }
+}
+
 thread_local! {
     /// The testing backend can be installed once per thread, but a test may open several windows.
     static BACKEND: () = i_slint_backend_testing::init_no_event_loop();
@@ -128,7 +150,7 @@ fn window_with_player(
 fn window_full(
     dir: &Path,
     recorder: FakeRecorder,
-    transcriber: FakeTranscriber,
+    transcriber: impl Transcriber,
 ) -> (meeting_scribe_ui::MainWindow, Store, FakePlayer) {
     BACKEND.with(|()| {});
     let store = Store::open(dir).unwrap();
@@ -439,4 +461,42 @@ fn playing_while_transcribing_keeps_both_states() {
     ui.invoke_toggle_play("a".into());
     assert_eq!(first_row(&ui).phase, 1);
     ui.invoke_cancel_transcribe("a".into());
+}
+
+#[test]
+fn retrying_replaces_the_transcript_and_a_failed_retry_keeps_the_old_one() {
+    let dir = tempfile::tempdir().unwrap();
+    saved_recording(&Store::open(dir.path()).unwrap(), "a");
+    let (ui, _, _) = window_full(dir.path(), FakeRecorder { start_error: None }, Sequence(0));
+    let saved = || {
+        load_transcript(&dir.path().join("recordings/a.transcript.json"))
+            .unwrap()
+            .segments[0]
+            .text
+            .clone()
+    };
+
+    ui.invoke_transcribe("a".into());
+    wait_until(|| first_row(&ui).phase == 2);
+    assert_eq!(first_row(&ui).transcript, "[00:00] run 1");
+
+    // The second run fails: the first transcript is still there, shown and saved.
+    ui.invoke_transcribe("a".into());
+    assert_eq!(first_row(&ui).phase, 1);
+    wait_until(|| first_row(&ui).phase == 2);
+    assert!(
+        ui.get_status().contains("no network"),
+        "{}",
+        ui.get_status()
+    );
+    assert_eq!(saved(), "run 1");
+    ui.invoke_toggle_transcript("a".into());
+    ui.invoke_toggle_transcript("a".into());
+    assert_eq!(first_row(&ui).transcript, "[00:00] run 1");
+
+    // The third succeeds and replaces it.
+    ui.invoke_transcribe("a".into());
+    wait_until(|| ui.get_status() == "Transcript ready.");
+    assert_eq!(saved(), "run 3");
+    assert_eq!(first_row(&ui).transcript, "[00:00] run 3");
 }

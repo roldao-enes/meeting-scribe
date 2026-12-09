@@ -248,6 +248,15 @@ component RecordingCard inherits Rectangle {
             wrap: word-wrap;
             text: root.data.transcript;
         }
+        if root.data.expanded: HorizontalLayout {
+            alignment: end;
+            PillButton {
+                text: "Retry";
+                enabled: root.can-transcribe;
+                description: root.can-transcribe ? "Transcribes this recording again; the current transcript is kept until the new one is ready" : "Another recording is being transcribed";
+                clicked => { root.transcribe(); }
+            }
+        }
     }
 }
 
