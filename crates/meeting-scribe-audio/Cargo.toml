@@ -10,7 +10,12 @@ publish.workspace = true
 [lints]
 workspace = true
 
-# The spike example is the only user for now; they become real dependencies with the recorder.
-[dev-dependencies]
+[dependencies]
+meeting-scribe-core = { path = "../meeting-scribe-core" }
 cpal = "0.18.2"
 hound = "3.5.1"
+rtrb = "0.4.1"
+rubato = "5.1.0"
+
+[dev-dependencies]
+tempfile = "3"
