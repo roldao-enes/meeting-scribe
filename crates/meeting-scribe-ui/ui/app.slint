@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-import { Palette, ScrollView } from "std-widgets.slint";
+import { Palette, ScrollView, TextEdit } from "std-widgets.slint";
 
 export struct RecordingRow {
     id: string,
@@ -9,6 +9,14 @@ export struct RecordingRow {
     playing: bool,
     /// 0..1, how far playback is.
     progress: float,
+    /// Transcription: 0 = none yet, 1 = in progress, 2 = a transcript exists.
+    phase: int,
+    /// 0..1, how far the in-progress transcription is.
+    work-progress: float,
+    /// The transcript is open under the row.
+    expanded: bool,
+    /// The transcript's text; only filled while `expanded`.
+    transcript: string,
 }
 
 // The look of the app. Follows the system's light/dark choice.
@@ -123,10 +131,45 @@ component RecordButton inherits Rectangle {
     }
 }
 
+/// A small outlined button with a text label.
+component PillButton inherits Rectangle {
+    in property <string> text;
+    in property <bool> enabled: true;
+    in property <string> description;
+    callback clicked();
+    width: 92px;
+    height: 32px;
+    border-radius: 16px;
+    border-width: 1px;
+    border-color: !root.enabled ? Theme.border : pill-touch.has-hover ? Theme.accent : Theme.accent.with-alpha(0.6);
+    background: root.enabled && pill-touch.has-hover ? Theme.accent.with-alpha(0.12) : transparent;
+    animate background, border-color { duration: 120ms; }
+    accessible-role: button;
+    accessible-label: root.text;
+    accessible-description: root.description;
+    accessible-enabled: root.enabled;
+    accessible-action-default => { if (root.enabled) { root.clicked(); } }
+    Text {
+        text: root.text;
+        color: root.enabled ? Theme.accent : Theme.muted.with-alpha(0.7);
+        font-size: 13px;
+    }
+    pill-touch := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
 component RecordingCard inherits Rectangle {
     in property <RecordingRow> data;
     in property <bool> can-play;
+    /// False while another recording is being transcribed (one at a time).
+    in property <bool> can-transcribe;
     callback toggle-play();
+    callback transcribe();
+    callback cancel-transcribe();
+    callback toggle-transcript();
     background: touch.has-hover ? Theme.surface-hover : Theme.surface;
     border-radius: 14px;
     border-width: 1px;
@@ -167,35 +210,43 @@ component RecordingCard inherits Rectangle {
                     overflow: elide;
                 }
             }
-            Rectangle {
-                width: 92px;
-                height: 32px;
+            if root.data.phase == 0: PillButton {
                 y: (parent.height - self.height) / 2;
-                border-radius: 16px;
-                border-width: 1px;
-                border-color: Theme.border;
-                accessible-role: button;
-                accessible-label: "Transcribe";
-                accessible-description: "Transcription is not available yet";
-                accessible-enabled: false;
-                Text {
-                    text: "Transcribe";
-                    color: Theme.muted.with-alpha(0.7);
-                    font-size: 13px;
-                }
+                text: "Transcribe";
+                enabled: root.can-transcribe;
+                description: root.can-transcribe ? "Turns this recording into text on this device" : "Another recording is being transcribed";
+                clicked => { root.transcribe(); }
+            }
+            if root.data.phase == 1: PillButton {
+                y: (parent.height - self.height) / 2;
+                text: "Cancel";
+                description: "Stops transcribing this recording";
+                clicked => { root.cancel-transcribe(); }
+            }
+            if root.data.phase == 2: PillButton {
+                y: (parent.height - self.height) / 2;
+                text: root.data.expanded ? "Hide" : "View";
+                description: root.data.expanded ? "Hides the transcript" : "Shows the transcript";
+                clicked => { root.toggle-transcript(); }
             }
         }
-        if root.data.playing: Rectangle {
+        if root.data.playing || root.data.phase == 1: Rectangle {
             height: 4px;
             border-radius: 2px;
             background: Theme.border;
             Rectangle {
                 x: 0;
-                width: parent.width * clamp(root.data.progress, 0, 1);
+                width: parent.width * clamp(root.data.playing ? root.data.progress : root.data.work-progress, 0, 1);
                 height: parent.height;
                 border-radius: 2px;
                 background: Theme.accent;
             }
+        }
+        if root.data.expanded: TextEdit {
+            height: 180px;
+            read-only: true;
+            wrap: word-wrap;
+            text: root.data.transcript;
         }
     }
 }
@@ -214,6 +265,11 @@ export component MainWindow inherits Window {
     in property <[RecordingRow]> recordings;
     callback toggle-recording();
     callback toggle-play(string);
+    callback transcribe(string);
+    callback cancel-transcribe(string);
+    callback toggle-transcript(string);
+    /// False while a transcription runs: they go one at a time.
+    in property <bool> can-transcribe: true;
 
     VerticalLayout {
         padding-left: 20px;
@@ -292,7 +348,11 @@ export component MainWindow inherits Window {
                 for row in root.recordings: RecordingCard {
                     data: row;
                     can-play: !root.recording;
+                    can-transcribe: root.can-transcribe;
                     toggle-play => { root.toggle-play(row.id); }
+                    transcribe => { root.transcribe(row.id); }
+                    cancel-transcribe => { root.cancel-transcribe(row.id); }
+                    toggle-transcript => { root.toggle-transcript(row.id); }
                 }
             }
         }

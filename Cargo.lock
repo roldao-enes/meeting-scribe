@@ -3016,6 +3016,7 @@ dependencies = [
  "i-slint-backend-testing",
  "meeting-scribe-audio",
  "meeting-scribe-core",
+ "meeting-scribe-stt",
  "slint",
  "slint-build",
  "tempfile",

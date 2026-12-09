@@ -35,6 +35,8 @@ slint = { workspace = true, features = ["backend-winit", "renderer-femtovg", "re
 directories = "6"
 # Microphone capture. Not on Android/iOS yet: those need their own permission and audio plumbing.
 meeting-scribe-audio = { path = "../meeting-scribe-audio" }
+# On-device transcription. Not on Android/iOS yet either.
+meeting-scribe-stt = { path = "../meeting-scribe-stt" }
 
 [target.'cfg(target_os = "android")'.dependencies]
 slint = { workspace = true, features = ["backend-android-activity-06", "renderer-software"] }

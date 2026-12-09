@@ -1,17 +1,20 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Connects a [`RecordingSession`] and a [`Player`] to the window: the Record/Stop button, the
-//! running timer, the list of past recordings with their Play buttons, and the messages. The session decides what is allowed; this module
-//! only reflects its answers on screen and saves finished recordings.
+//! Connects a [`RecordingSession`], a [`Player`] and a [`TranscriptionService`] to the window: the
+//! Record/Stop button, the running timer, the list of past recordings with their Play and
+//! Transcribe buttons, and the messages. The core types decide what is allowed; this module only
+//! reflects their answers on screen and saves finished recordings.
 
 use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use chrono::{Local, TimeZone};
 use meeting_scribe_core::{
-    Player, Recorder, RecorderError, Recording, RecordingError, RecordingSession, RecordingState,
-    Store, StoreError, format_clock,
+    Player, Progress, Recorder, RecorderError, Recording, RecordingError, RecordingSession,
+    RecordingState, Store, StoreError, TranscribeError, Transcriber, TranscriptionEvent,
+    TranscriptionService, format_clock, load_transcript, transcript_path,
 };
 use slint::{
     CloseRequestResponse, ComponentHandle, Model, ModelRc, Timer, TimerMode, VecModel, Weak,
@@ -23,6 +26,8 @@ use crate::{MainWindow, RecordingRow};
 const TICK: Duration = Duration::from_millis(250);
 /// How often the playback progress bar refreshes.
 const PLAY_TICK: Duration = Duration::from_millis(100);
+/// How often the UI asks the transcription worker what it has done.
+const WORK_TICK: Duration = Duration::from_millis(150);
 
 struct Controller<R, P> {
     ui: Weak<MainWindow>,
@@ -37,22 +42,45 @@ struct Controller<R, P> {
     rows: Rc<VecModel<RecordingRow>>,
     /// The recording being played, if any.
     playing: RefCell<Option<String>>,
+    /// Runs transcriptions on a worker thread, one at a time.
+    service: RefCell<TranscriptionService>,
+    /// Ids whose transcript file exists.
+    transcribed: RefCell<HashSet<String>>,
+    /// The running transcription: id -> (what it is doing, 0..1).
+    work: RefCell<HashMap<String, (String, f32)>>,
+    /// The recording whose transcript is open.
+    expanded: RefCell<Option<String>>,
     timer: Timer,
     play_timer: Timer,
+    work_timer: Timer,
 }
 
-/// Hooks the recording and playback controls of `ui` up to `recorder` and `player`, saving audio
-/// under `dir` and listing `existing` recordings.
+/// Hooks the recording, playback and transcription controls of `ui` up to `recorder`, `player` and
+/// `transcriber`, saving audio and transcripts under `dir` and listing `existing` recordings.
 pub(crate) fn wire<R: Recorder + 'static, P: Player + 'static>(
     ui: &MainWindow,
     store: Store,
     recorder: R,
     player: P,
+    transcriber: impl Transcriber,
     dir: PathBuf,
     existing: &[Recording],
 ) {
+    let transcribed: HashSet<String> = existing
+        .iter()
+        .filter(|r| transcript_path(&dir, r).exists())
+        .map(|r| r.id.clone())
+        .collect();
     let rows = Rc::new(VecModel::from(
-        existing.iter().rev().map(row).collect::<Vec<_>>(),
+        existing
+            .iter()
+            .rev()
+            .map(|r| {
+                let mut shown = row(r);
+                shown.phase = if transcribed.contains(&r.id) { 2 } else { 0 };
+                shown
+            })
+            .collect::<Vec<_>>(),
     ));
     ui.set_recordings(ModelRc::from(Rc::clone(&rows)));
 
@@ -65,14 +93,25 @@ pub(crate) fn wire<R: Recorder + 'static, P: Player + 'static>(
         recordings: RefCell::new(existing.to_vec()),
         rows,
         playing: RefCell::new(None),
+        service: RefCell::new(TranscriptionService::new(transcriber)),
+        transcribed: RefCell::new(transcribed),
+        work: RefCell::new(HashMap::new()),
+        expanded: RefCell::new(None),
         timer: Timer::default(),
         play_timer: Timer::default(),
+        work_timer: Timer::default(),
     });
 
     let this = Rc::clone(&controller);
     ui.on_toggle_recording(move || this.toggle());
     let this = Rc::clone(&controller);
     ui.on_toggle_play(move |id| this.toggle_play(id.as_str()));
+    let this = Rc::clone(&controller);
+    ui.on_transcribe(move |id| this.transcribe(id.as_str()));
+    let this = Rc::clone(&controller);
+    ui.on_cancel_transcribe(move |id| this.cancel_transcribe(id.as_str()));
+    let this = Rc::clone(&controller);
+    ui.on_toggle_transcript(move |id| this.toggle_transcript(id.as_str()));
 
     // Closing the window mid-recording keeps what was captured instead of leaving an unlisted file.
     let this = controller;
@@ -172,7 +211,7 @@ impl<R: Recorder + 'static, P: Player + 'static> Controller<R, P> {
         match result {
             Ok(()) => {
                 *self.playing.borrow_mut() = Some(id.to_owned());
-                self.show_progress(&recording);
+                self.refresh(id);
                 let weak = Rc::downgrade(self);
                 self.play_timer
                     .start(TimerMode::Repeated, PLAY_TICK, move || {
@@ -196,43 +235,69 @@ impl<R: Recorder + 'static, P: Player + 'static> Controller<R, P> {
         let Some(id) = self.playing.borrow_mut().take() else {
             return;
         };
-        let found = self
-            .recordings
-            .borrow()
-            .iter()
-            .find(|r| r.id == id)
-            .cloned();
-        if let (Some(recording), Some(index)) = (found, self.row_index(&id)) {
-            self.rows.set_row_data(index, row(&recording));
-        }
+        self.refresh(&id);
     }
 
     fn row_index(&self, id: &str) -> Option<usize> {
         (0..self.rows.row_count()).find(|&i| self.rows.row_data(i).is_some_and(|r| r.id == id))
     }
 
-    /// Shows how far playback of `recording` has got.
-    fn show_progress(&self, recording: &Recording) {
-        let Some(index) = self.row_index(&recording.id) else {
-            return;
-        };
-        let position = u64::try_from(self.player.borrow().position().as_millis())
-            .unwrap_or(u64::MAX)
-            .min(recording.duration_ms);
+    fn find(&self, id: &str) -> Option<Recording> {
+        self.recordings
+            .borrow()
+            .iter()
+            .find(|r| r.id == id)
+            .cloned()
+    }
+
+    /// Redraws one row from the current playback and transcription state.
+    fn refresh(&self, id: &str) {
+        if let (Some(recording), Some(index)) = (self.find(id), self.row_index(id)) {
+            self.rows.set_row_data(index, self.render(&recording));
+        }
+    }
+
+    fn render(&self, recording: &Recording) -> RecordingRow {
         let mut shown = row(recording);
-        shown.playing = true;
-        shown.progress = if recording.duration_ms == 0 {
-            0.0
-        } else {
-            position as f32 / recording.duration_ms as f32
-        };
-        shown.detail = format!(
-            "{} / {}",
-            format_clock(position),
-            format_clock(recording.duration_ms)
-        )
-        .into();
-        self.rows.set_row_data(index, shown);
+        if self.playing.borrow().as_deref() == Some(recording.id.as_str()) {
+            let position = u64::try_from(self.player.borrow().position().as_millis())
+                .unwrap_or(u64::MAX)
+                .min(recording.duration_ms);
+            shown.playing = true;
+            shown.progress = if recording.duration_ms == 0 {
+                0.0
+            } else {
+                position as f32 / recording.duration_ms as f32
+            };
+            shown.detail = format!(
+                "{} / {}",
+                format_clock(position),
+                format_clock(recording.duration_ms)
+            )
+            .into();
+        }
+        if let Some((text, fraction)) = self.work.borrow().get(&recording.id) {
+            shown.phase = 1;
+            shown.work_progress = *fraction;
+            if !shown.playing {
+                shown.detail = text.as_str().into();
+            }
+        } else if self.transcribed.borrow().contains(&recording.id) {
+            shown.phase = 2;
+            if self.expanded.borrow().as_deref() == Some(recording.id.as_str()) {
+                shown.expanded = true;
+                shown.transcript = self.transcript_text(recording).into();
+            }
+        }
+        shown
+    }
+
+    fn transcript_text(&self, recording: &Recording) -> String {
+        match load_transcript(&transcript_path(&self.dir, recording)) {
+            Ok(t) if t.segments.is_empty() => "No speech was detected.".to_owned(),
+            Ok(t) => t.to_text(),
+            Err(error) => format!("Could not read the transcript: {error}"),
+        }
     }
 
     /// Called by the playback timer: refresh the progress bar, or reset the row when the audio
@@ -246,15 +311,118 @@ impl<R: Recorder + 'static, P: Player + 'static> Controller<R, P> {
             self.stop_playback();
             return;
         }
-        let found = self
-            .recordings
-            .borrow()
-            .iter()
-            .find(|r| r.id == id)
-            .cloned();
-        if let Some(recording) = found {
-            self.show_progress(&recording);
+        self.refresh(&id);
+    }
+
+    fn set_status(&self, message: String) {
+        if let Some(ui) = self.ui.upgrade() {
+            ui.set_status(message.into());
         }
+    }
+
+    fn transcribe(self: &Rc<Self>, id: &str) {
+        let Some(recording) = self.find(id) else {
+            return;
+        };
+        let submitted = self.service.borrow_mut().submit(
+            id,
+            recording.path(&self.dir),
+            transcript_path(&self.dir, &recording),
+        );
+        if submitted.is_err() {
+            self.set_status("Another recording is already being transcribed.".into());
+            return;
+        }
+        self.work
+            .borrow_mut()
+            .insert(id.to_owned(), ("Preparing…".to_owned(), 0.0));
+        self.set_status(String::new());
+        if let Some(ui) = self.ui.upgrade() {
+            ui.set_can_transcribe(false);
+        }
+        self.refresh(id);
+        let weak = Rc::downgrade(self);
+        self.work_timer
+            .start(TimerMode::Repeated, WORK_TICK, move || {
+                if let Some(controller) = weak.upgrade() {
+                    controller.work_tick();
+                }
+            });
+    }
+
+    fn cancel_transcribe(&self, id: &str) {
+        self.service.borrow().cancel();
+        if let Some(entry) = self.work.borrow_mut().get_mut(id) {
+            entry.0 = "Cancelling…".to_owned();
+        }
+        self.refresh(id);
+    }
+
+    fn toggle_transcript(&self, id: &str) {
+        let previous = {
+            let mut open = self.expanded.borrow_mut();
+            let previous = open.take();
+            if previous.as_deref() != Some(id) {
+                *open = Some(id.to_owned());
+            }
+            previous
+        };
+        if let Some(previous) = previous {
+            self.refresh(&previous);
+        }
+        self.refresh(id);
+    }
+
+    /// Called by the work timer: show what the worker reported since last time.
+    fn work_tick(&self) {
+        let events = self.service.borrow_mut().poll();
+        for event in events {
+            match event {
+                TranscriptionEvent::Progress { id, progress } => {
+                    let (text, fraction) = describe_progress(progress);
+                    // A late event for a job that already ended must not bring its bar back.
+                    if let Some(entry) = self.work.borrow_mut().get_mut(&id)
+                        && entry.0 != "Cancelling…"
+                    {
+                        *entry = (text, fraction);
+                    }
+                    self.refresh(&id);
+                }
+                TranscriptionEvent::Finished { id, result } => {
+                    self.work.borrow_mut().remove(&id);
+                    match result {
+                        Ok(()) => {
+                            self.transcribed.borrow_mut().insert(id.clone());
+                            // Show it straight away: that is what the click was for.
+                            *self.expanded.borrow_mut() = Some(id.clone());
+                            self.set_status("Transcript ready.".into());
+                        }
+                        Err(TranscribeError::Cancelled) => {
+                            self.set_status("Transcription cancelled.".into());
+                        }
+                        Err(error) => self.set_status(format!("Transcription failed: {error}")),
+                    }
+                    self.refresh(&id);
+                    if let Some(ui) = self.ui.upgrade() {
+                        ui.set_can_transcribe(true);
+                    }
+                }
+            }
+        }
+        if self.service.borrow().active().is_none() {
+            self.work_timer.stop();
+        }
+    }
+}
+
+fn describe_progress(progress: Progress) -> (String, f32) {
+    match progress {
+        Progress::PreparingModel(f) if f <= 0.0 => ("Preparing…".to_owned(), 0.0),
+        Progress::PreparingModel(f) => (
+            format!("Downloading the speech model… {:.0}%", f * 100.0),
+            f,
+        ),
+        Progress::Transcribing(f) => (format!("Transcribing… {:.0}%", f * 100.0), f),
     }
 }
 
@@ -278,6 +446,10 @@ fn row(recording: &Recording) -> RecordingRow {
         detail: format_clock(recording.duration_ms).into(),
         playing: false,
         progress: 0.0,
+        phase: 0,
+        work_progress: 0.0,
+        expanded: false,
+        transcript: "".into(),
     }
 }
 

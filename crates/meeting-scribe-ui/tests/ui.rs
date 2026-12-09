@@ -10,7 +10,8 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use meeting_scribe_core::{
-    AppState, Player, PlayerError, Recorder, RecorderError, Recording, Store,
+    AppState, Player, PlayerError, Progress, Recorder, RecorderError, Recording, Store,
+    TranscribeError, Transcriber, TranscriptSegment, load_transcript,
 };
 use slint::{ComponentHandle, Model};
 
@@ -71,6 +72,41 @@ impl Player for FakePlayer {
     }
 }
 
+/// Pretends to transcribe: says one line, fails, or keeps going until cancelled.
+#[derive(Clone, Copy)]
+enum FakeTranscriber {
+    Says(&'static str),
+    Fails,
+    UntilCancelled,
+}
+
+impl Transcriber for FakeTranscriber {
+    fn transcribe(
+        &mut self,
+        _audio: &Path,
+        progress: &mut dyn FnMut(Progress) -> bool,
+    ) -> Result<Vec<TranscriptSegment>, TranscribeError> {
+        match *self {
+            Self::Says(text) => {
+                progress(Progress::Transcribing(0.5));
+                Ok(vec![TranscriptSegment {
+                    start_ms: 3_000,
+                    end_ms: 4_000,
+                    text: text.into(),
+                    lang: "pt".into(),
+                }])
+            }
+            Self::Fails => Err(TranscribeError::Model("no network".into())),
+            Self::UntilCancelled => loop {
+                if !progress(Progress::PreparingModel(0.25)) {
+                    return Err(TranscribeError::Cancelled);
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            },
+        }
+    }
+}
+
 thread_local! {
     /// The testing backend can be installed once per thread, but a test may open several windows.
     static BACKEND: () = i_slint_backend_testing::init_no_event_loop();
@@ -85,6 +121,15 @@ fn window_with_player(
     dir: &Path,
     recorder: FakeRecorder,
 ) -> (meeting_scribe_ui::MainWindow, Store, FakePlayer) {
+    let (ui, store, player) = window_full(dir, recorder, FakeTranscriber::Says("olá"));
+    (ui, store, player)
+}
+
+fn window_full(
+    dir: &Path,
+    recorder: FakeRecorder,
+    transcriber: FakeTranscriber,
+) -> (meeting_scribe_ui::MainWindow, Store, FakePlayer) {
     BACKEND.with(|()| {});
     let store = Store::open(dir).unwrap();
     let player = FakePlayer::default();
@@ -92,6 +137,7 @@ fn window_with_player(
         store.clone(),
         recorder,
         player.clone(),
+        transcriber,
         dir.join("recordings"),
     )
     .unwrap();
@@ -99,6 +145,8 @@ fn window_with_player(
 }
 
 fn saved_recording(store: &Store, id: &str) {
+    // Real recordings create this directory when they start.
+    std::fs::create_dir_all(store.path().parent().unwrap().join("recordings")).unwrap();
     store
         .save(&AppState {
             recordings: vec![Recording {
@@ -272,4 +320,123 @@ fn closing_the_window_while_recording_saves_the_recording() {
     ui.window()
         .dispatch_event(slint::platform::WindowEvent::CloseRequested);
     assert_eq!(store.load().unwrap().recordings.len(), 1);
+}
+
+/// Lets the UI's timers run until `done` holds, the way a running event loop would.
+fn wait_until(mut done: impl FnMut() -> bool) {
+    for _ in 0..1000 {
+        i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(200));
+        if done() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    panic!("the UI never reached the expected state");
+}
+
+fn first_row(ui: &meeting_scribe_ui::MainWindow) -> meeting_scribe_ui::RecordingRow {
+    ui.get_recordings().row_data(0).unwrap()
+}
+
+#[test]
+fn transcribing_saves_a_transcript_and_shows_it() {
+    let dir = tempfile::tempdir().unwrap();
+    saved_recording(&Store::open(dir.path()).unwrap(), "a");
+    let (ui, _, _) = window_full(
+        dir.path(),
+        FakeRecorder { start_error: None },
+        FakeTranscriber::Says("vamos falar do orçamento"),
+    );
+    assert_eq!(first_row(&ui).phase, 0);
+
+    ui.invoke_transcribe("a".into());
+    assert_eq!(first_row(&ui).phase, 1);
+    assert!(!ui.get_can_transcribe());
+
+    wait_until(|| first_row(&ui).phase == 2);
+    let row = first_row(&ui);
+    assert!(row.expanded);
+    assert_eq!(row.transcript, "[00:03] vamos falar do orçamento");
+    assert!(ui.get_can_transcribe());
+    assert_eq!(ui.get_status(), "Transcript ready.");
+
+    let saved = load_transcript(&dir.path().join("recordings/a.transcript.json")).unwrap();
+    assert_eq!(saved.segments[0].text, "vamos falar do orçamento");
+
+    // The transcript can be hidden and shown again.
+    ui.invoke_toggle_transcript("a".into());
+    assert!(!first_row(&ui).expanded);
+    ui.invoke_toggle_transcript("a".into());
+    assert!(first_row(&ui).expanded);
+}
+
+#[test]
+fn an_existing_transcript_is_offered_after_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    saved_recording(&Store::open(dir.path()).unwrap(), "a");
+    {
+        let (ui, _) = window(dir.path(), FakeRecorder { start_error: None });
+        ui.invoke_transcribe("a".into());
+        wait_until(|| first_row(&ui).phase == 2);
+    }
+    let (ui, _) = window(dir.path(), FakeRecorder { start_error: None });
+    let row = first_row(&ui);
+    assert_eq!(row.phase, 2);
+    assert!(!row.expanded);
+}
+
+#[test]
+fn a_failed_transcription_says_why_and_can_be_retried() {
+    let dir = tempfile::tempdir().unwrap();
+    saved_recording(&Store::open(dir.path()).unwrap(), "a");
+    let (ui, _, _) = window_full(
+        dir.path(),
+        FakeRecorder { start_error: None },
+        FakeTranscriber::Fails,
+    );
+    ui.invoke_transcribe("a".into());
+    wait_until(|| first_row(&ui).phase == 0);
+    assert!(
+        ui.get_status().contains("no network"),
+        "{}",
+        ui.get_status()
+    );
+    assert!(ui.get_can_transcribe());
+    assert!(!dir.path().join("recordings/a.transcript.json").exists());
+}
+
+#[test]
+fn cancelling_a_transcription_leaves_the_row_untranscribed() {
+    let dir = tempfile::tempdir().unwrap();
+    saved_recording(&Store::open(dir.path()).unwrap(), "a");
+    let (ui, _, _) = window_full(
+        dir.path(),
+        FakeRecorder { start_error: None },
+        FakeTranscriber::UntilCancelled,
+    );
+    ui.invoke_transcribe("a".into());
+    wait_until(|| first_row(&ui).detail.contains("Downloading"));
+    ui.invoke_cancel_transcribe("a".into());
+    wait_until(|| first_row(&ui).phase == 0);
+    assert_eq!(ui.get_status(), "Transcription cancelled.");
+    assert!(ui.get_can_transcribe());
+}
+
+#[test]
+fn playing_while_transcribing_keeps_both_states() {
+    let dir = tempfile::tempdir().unwrap();
+    saved_recording(&Store::open(dir.path()).unwrap(), "a");
+    let (ui, _, _) = window_full(
+        dir.path(),
+        FakeRecorder { start_error: None },
+        FakeTranscriber::UntilCancelled,
+    );
+    ui.invoke_transcribe("a".into());
+    ui.invoke_toggle_play("a".into());
+    let row = first_row(&ui);
+    assert!(row.playing);
+    assert_eq!(row.phase, 1);
+    ui.invoke_toggle_play("a".into());
+    assert_eq!(first_row(&ui).phase, 1);
+    ui.invoke_cancel_transcribe("a".into());
 }

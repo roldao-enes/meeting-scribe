@@ -2,7 +2,7 @@
 //! The Slint UI and the entry points for each platform. Logic belongs in `meeting-scribe-core`;
 //! this crate only wires it to widgets.
 
-use meeting_scribe_core::{Player, Recorder, Store};
+use meeting_scribe_core::{Player, Recorder, Store, Transcriber};
 use slint::ComponentHandle;
 use std::path::PathBuf;
 
@@ -24,19 +24,21 @@ pub enum Error {
 pub fn build_window(data_dir: PathBuf) -> Result<MainWindow, Error> {
     let recordings = data_dir.join("recordings");
     build_window_with(
-        Store::open(data_dir)?,
+        Store::open(&data_dir)?,
         default_recorder(),
         default_player(),
+        default_transcriber(data_dir.join("models")),
         recordings,
     )
 }
 
-/// Builds the window on any [`Store`], [`Recorder`] and [`Player`], keeping audio files in
-/// `recordings_dir`: the one place UI and logic are wired together.
+/// Builds the window on any [`Store`], [`Recorder`], [`Player`] and [`Transcriber`], keeping audio
+/// files and transcripts in `recordings_dir`: the one place UI and logic are wired together.
 pub fn build_window_with(
     store: Store,
     recorder: impl Recorder + 'static,
     player: impl Player + 'static,
+    transcriber: impl Transcriber,
     recordings_dir: impl Into<PathBuf>,
 ) -> Result<MainWindow, Error> {
     let state = store.record_launch()?;
@@ -46,6 +48,7 @@ pub fn build_window_with(
         store,
         recorder,
         player,
+        transcriber,
         recordings_dir.into(),
         &state.recordings,
     );
@@ -56,6 +59,31 @@ pub fn build_window_with(
 #[cfg(not(any(target_os = "android", target_os = "ios", target_arch = "wasm32")))]
 fn default_recorder() -> impl Recorder + 'static {
     meeting_scribe_audio::CpalRecorder::new()
+}
+
+/// The on-device speech engine; it downloads its model into `models_dir` on first use.
+#[cfg(not(any(target_os = "android", target_os = "ios", target_arch = "wasm32")))]
+fn default_transcriber(models_dir: PathBuf) -> impl Transcriber {
+    meeting_scribe_stt::SherpaTranscriber::new(models_dir)
+}
+
+/// Android and iOS have no speech engine wired up yet.
+#[cfg(any(target_os = "android", target_os = "ios"))]
+fn default_transcriber(_models_dir: PathBuf) -> impl Transcriber {
+    use meeting_scribe_core::{Progress, TranscribeError, TranscriptSegment};
+    struct Unavailable;
+    impl Transcriber for Unavailable {
+        fn transcribe(
+            &mut self,
+            _: &std::path::Path,
+            _: &mut dyn FnMut(Progress) -> bool,
+        ) -> Result<Vec<TranscriptSegment>, TranscribeError> {
+            Err(TranscribeError::Failed(
+                "transcription is not available on this platform yet".into(),
+            ))
+        }
+    }
+    Unavailable
 }
 
 /// The speakers for this platform.
