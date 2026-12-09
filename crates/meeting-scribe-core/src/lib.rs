@@ -2,7 +2,10 @@
 //! Application logic with no UI and no platform code, so it is trivially testable and shared by
 //! the desktop, Android, iOS and web builds. Put your domain here; keep Slint out of this crate.
 
+mod playback;
 mod recording;
+
+pub use playback::{Player, PlayerError};
 
 pub use recording::{
     Recorder, RecorderError, Recording, RecordingError, RecordingSession, RecordingState,
