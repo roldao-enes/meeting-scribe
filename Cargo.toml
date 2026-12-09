@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/meeting-scribe-core", "crates/meeting-scribe-ui", "crates/meeting-scribe-audio"]
+members = ["crates/meeting-scribe-core", "crates/meeting-scribe-ui", "crates/meeting-scribe-audio", "crates/meeting-scribe-stt"]
 
 [workspace.package]
 edition = "2024"

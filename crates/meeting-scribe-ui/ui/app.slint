@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-import { Palette, ScrollView } from "std-widgets.slint";
+import { Palette, ScrollView, TextEdit } from "std-widgets.slint";
 
 export struct RecordingRow {
     id: string,
@@ -9,6 +9,14 @@ export struct RecordingRow {
     playing: bool,
     /// 0..1, how far playback is.
     progress: float,
+    /// Transcription: 0 = none yet, 1 = in progress, 2 = a transcript exists.
+    phase: int,
+    /// 0..1, how far the in-progress transcription is.
+    work-progress: float,
+    /// The transcript is open under the row.
+    expanded: bool,
+    /// The transcript's text; only filled while `expanded`.
+    transcript: string,
 }
 
 // The look of the app. Follows the system's light/dark choice.
@@ -28,12 +36,13 @@ component IconButton inherits Rectangle {
     in property <bool> active;
     in property <bool> enabled: true;
     in property <string> label;
+    out property <bool> has-hover: touch.has-hover;
     callback clicked();
     width: 40px;
     height: 40px;
     border-radius: 20px;
     background: !root.enabled ? Theme.surface-hover : root.active ? Theme.accent : touch.has-hover ? Theme.accent.with-alpha(0.25) : Theme.accent.with-alpha(0.14);
-    animate background { duration: 120ms; }
+    animate background { duration: 160ms; easing: ease-out; }
     accessible-role: button;
     accessible-label: root.label;
     accessible-enabled: root.enabled;
@@ -68,6 +77,52 @@ component PlayGlyph inherits Rectangle {
         alignment: center;
         Rectangle { width: 4px; background: root.tint; border-radius: 1px; }
         Rectangle { width: 4px; background: root.tint; border-radius: 1px; }
+    }
+}
+
+/// A small trash-can button that only shows when asked to.
+component DeleteButton inherits Rectangle {
+    in property <bool> shown;
+    in property <string> label;
+    out property <bool> has-hover: del-touch.has-hover;
+    callback clicked();
+    width: 32px;
+    height: 32px;
+    border-radius: 16px;
+    opacity: root.shown ? 1 : 0;
+    animate opacity { duration: 160ms; easing: ease-out; }
+    background: del-touch.has-hover ? Theme.record.with-alpha(0.18) : transparent;
+    animate background { duration: 120ms; }
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-action-default => { root.clicked(); }
+    Path {
+        width: 14px;
+        height: 14px;
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        viewbox-width: 14;
+        viewbox-height: 14;
+        stroke: del-touch.has-hover ? Theme.record : Theme.muted;
+        stroke-width: 1.5px;
+        fill: transparent;
+        // Lid and handle
+        MoveTo { x: 1; y: 3; }
+        LineTo { x: 13; y: 3; }
+        MoveTo { x: 5; y: 3; }
+        LineTo { x: 5; y: 1; }
+        LineTo { x: 9; y: 1; }
+        LineTo { x: 9; y: 3; }
+        // Bin
+        MoveTo { x: 2.5; y: 3; }
+        LineTo { x: 3.5; y: 13; }
+        LineTo { x: 10.5; y: 13; }
+        LineTo { x: 11.5; y: 3; }
+    }
+    del-touch := TouchArea {
+        enabled: root.shown;
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
     }
 }
 
@@ -123,24 +178,64 @@ component RecordButton inherits Rectangle {
     }
 }
 
+/// A small outlined button with a text label.
+component PillButton inherits Rectangle {
+    in property <string> text;
+    in property <bool> enabled: true;
+    in property <string> description;
+    out property <bool> has-hover: pill-touch.has-hover;
+    callback clicked();
+    width: 92px;
+    height: 34px;
+    border-radius: 17px;
+    border-width: 1px;
+    border-color: !root.enabled ? Theme.border : pill-touch.has-hover ? Theme.accent : Theme.accent.with-alpha(0.6);
+    background: root.enabled && pill-touch.has-hover ? Theme.accent.with-alpha(0.12) : transparent;
+    animate background, border-color { duration: 120ms; }
+    accessible-role: button;
+    accessible-label: root.text;
+    accessible-description: root.description;
+    accessible-enabled: root.enabled;
+    accessible-action-default => { if (root.enabled) { root.clicked(); } }
+    Text {
+        text: root.text;
+        color: root.enabled ? Theme.accent : Theme.muted.with-alpha(0.7);
+        font-size: 13px;
+    }
+    pill-touch := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
 component RecordingCard inherits Rectangle {
     in property <RecordingRow> data;
     in property <bool> can-play;
+    /// False while another recording is being transcribed (one at a time).
+    in property <bool> can-transcribe;
     callback toggle-play();
-    background: touch.has-hover ? Theme.surface-hover : Theme.surface;
-    border-radius: 14px;
+    callback transcribe();
+    callback cancel-transcribe();
+    callback toggle-transcript();
+    callback open-transcript();
+    callback delete();
+    /// How tall the open transcript is.
+    in property <length> transcript-height: 260px;
+    property <bool> hot: touch.has-hover || play-btn.has-hover || del-btn.has-hover || action-btn.has-hover;
+    background: root.hot ? Theme.surface-hover : Theme.surface;
+    border-radius: 16px;
     border-width: 1px;
     border-color: root.data.playing ? Theme.accent.with-alpha(0.6) : Theme.border;
-    animate background, border-color { duration: 120ms; }
+    animate background, border-color { duration: 180ms; easing: ease-out; }
     touch := TouchArea { }
 
     VerticalLayout {
-        padding: 12px;
-        padding-left: 14px;
-        spacing: 10px;
+        padding: 16px;
+        spacing: 14px;
         HorizontalLayout {
-            spacing: 12px;
-            IconButton {
+            spacing: 0px;
+            play-btn := IconButton {
                 active: root.data.playing;
                 enabled: root.can-play;
                 label: root.data.playing ? "Pause recording from \{root.data.title}" : "Play recording from \{root.data.title}";
@@ -150,6 +245,7 @@ component RecordingCard inherits Rectangle {
                     tint: root.data.playing ? white : Theme.accent;
                 }
             }
+            Rectangle { width: 14px; }
             VerticalLayout {
                 horizontal-stretch: 1;
                 alignment: center;
@@ -167,34 +263,72 @@ component RecordingCard inherits Rectangle {
                     overflow: elide;
                 }
             }
-            Rectangle {
-                width: 92px;
-                height: 32px;
+            Rectangle { width: 14px; }
+            action-btn := PillButton {
                 y: (parent.height - self.height) / 2;
-                border-radius: 16px;
-                border-width: 1px;
-                border-color: Theme.border;
-                accessible-role: button;
-                accessible-label: "Transcribe";
-                accessible-description: "Transcription is not available yet";
-                accessible-enabled: false;
-                Text {
-                    text: "Transcribe";
-                    color: Theme.muted.with-alpha(0.7);
-                    font-size: 13px;
+                text: root.data.phase == 0 ? "Transcribe" : root.data.phase == 1 ? "Cancel" : root.data.expanded ? "Hide" : "View";
+                enabled: root.data.phase != 0 || root.can-transcribe;
+                description: root.data.phase == 0 ? (root.can-transcribe ? "Turns this recording into text on this device" : "Another recording is being transcribed") : root.data.phase == 1 ? "Stops transcribing this recording" : root.data.expanded ? "Hides the transcript" : "Shows the transcript";
+                clicked => {
+                    if (root.data.phase == 0) { root.transcribe(); }
+                    else if (root.data.phase == 1) { root.cancel-transcribe(); }
+                    else { root.toggle-transcript(); }
+                }
+            }
+            // Makes room for the trash can by growing, so the pill slides over as it swoops in.
+            Rectangle {
+                width: root.hot && root.data.phase != 1 ? 46px : 0px;
+                clip: true;
+                animate width { duration: 220ms; easing: cubic-bezier(0.2, 0.8, 0.2, 1); }
+                del-btn := DeleteButton {
+                    x: parent.width - self.width;
+                    y: (parent.height - self.height) / 2;
+                    shown: root.hot && root.data.phase != 1;
+                    label: "Delete recording from \{root.data.title}";
+                    clicked => { root.delete(); }
                 }
             }
         }
-        if root.data.playing: Rectangle {
+        if root.data.playing || root.data.phase == 1: Rectangle {
             height: 4px;
             border-radius: 2px;
             background: Theme.border;
             Rectangle {
                 x: 0;
-                width: parent.width * clamp(root.data.progress, 0, 1);
+                width: parent.width * clamp(root.data.playing ? root.data.progress : root.data.work-progress, 0, 1);
                 height: parent.height;
                 border-radius: 2px;
                 background: Theme.accent;
+            }
+        }
+        // Opens and closes smoothly; the text is only built while any of it is visible.
+        reveal := Rectangle {
+            height: root.data.expanded ? root.transcript-height + 52px : 0px;
+            clip: true;
+            animate height { duration: 220ms; easing: ease-in-out; }
+            if root.data.expanded || reveal.height > 0: VerticalLayout {
+                spacing: 12px;
+                TextEdit {
+                    height: root.transcript-height;
+                    read-only: true;
+                    wrap: word-wrap;
+                    text: root.data.transcript;
+                }
+                HorizontalLayout {
+                    alignment: end;
+                    spacing: 10px;
+                    PillButton {
+                        text: "Open file";
+                        description: "Opens the transcript file with the default app of your system";
+                        clicked => { root.open-transcript(); }
+                    }
+                    PillButton {
+                        text: "Retry";
+                        enabled: root.can-transcribe;
+                        description: root.can-transcribe ? "Transcribes this recording again; the current transcript is kept until the new one is ready" : "Another recording is being transcribed";
+                        clicked => { root.transcribe(); }
+                    }
+                }
             }
         }
     }
@@ -214,18 +348,25 @@ export component MainWindow inherits Window {
     in property <[RecordingRow]> recordings;
     callback toggle-recording();
     callback toggle-play(string);
+    callback transcribe(string);
+    callback cancel-transcribe(string);
+    callback toggle-transcript(string);
+    callback open-transcript(string);
+    callback delete-recording(string);
+    /// False while a transcription runs: they go one at a time.
+    in property <bool> can-transcribe: true;
 
     VerticalLayout {
-        padding-left: 20px;
-        padding-right: 20px;
-        padding-top: 24px;
+        padding-left: 28px;
+        padding-right: 28px;
+        padding-top: 32px;
         spacing: 0px;
 
         // Recorder
         VerticalLayout {
             alignment: center;
             spacing: 14px;
-            padding-bottom: 20px;
+            padding-bottom: 28px;
             Text {
                 text: "Meeting Scribe";
                 color: Theme.muted;
@@ -272,7 +413,7 @@ export component MainWindow inherits Window {
             font-weight: 700;
             accessible-role: none;
         }
-        Rectangle { height: 10px; }
+        Rectangle { height: 16px; }
         if root.recordings.length == 0: Rectangle {
             vertical-stretch: 1;
             Text {
@@ -287,12 +428,19 @@ export component MainWindow inherits Window {
             vertical-stretch: 1;
             min-height: 120px;
             VerticalLayout {
-                spacing: 10px;
-                padding-bottom: 20px;
+                spacing: 14px;
+                padding-bottom: 28px;
                 for row in root.recordings: RecordingCard {
                     data: row;
                     can-play: !root.recording;
+                    can-transcribe: root.can-transcribe;
                     toggle-play => { root.toggle-play(row.id); }
+                    transcribe => { root.transcribe(row.id); }
+                    cancel-transcribe => { root.cancel-transcribe(row.id); }
+                    transcript-height: max(240px, root.height - 300px);
+                    toggle-transcript => { root.toggle-transcript(row.id); }
+                    open-transcript => { root.open-transcript(row.id); }
+                    delete => { root.delete-recording(row.id); }
                 }
             }
         }

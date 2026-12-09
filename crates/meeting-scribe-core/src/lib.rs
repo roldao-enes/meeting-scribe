@@ -4,12 +4,18 @@
 
 mod playback;
 mod recording;
+mod transcription;
 
 pub use playback::{Player, PlayerError};
 
 pub use recording::{
     Recorder, RecorderError, Recording, RecordingError, RecordingSession, RecordingState,
     format_clock,
+};
+
+pub use transcription::{
+    Busy, Progress, TranscribeError, Transcriber, Transcript, TranscriptSegment,
+    TranscriptionEvent, TranscriptionService, load_transcript, save_transcript, transcript_path,
 };
 
 use std::fs;
