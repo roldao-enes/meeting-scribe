@@ -1,0 +1,16 @@
+[package]
+name = "meeting-scribe-audio"
+version = "0.2.0"
+description = "Microphone capture to WAV. Keeps native audio dependencies out of the core crate."
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+# The spike example is the only user for now; they become real dependencies with the recorder.
+[dev-dependencies]
+cpal = "0.18.2"
+hound = "3.5.1"
