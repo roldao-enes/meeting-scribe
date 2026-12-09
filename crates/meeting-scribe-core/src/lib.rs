@@ -2,6 +2,12 @@
 //! Application logic with no UI and no platform code, so it is trivially testable and shared by
 //! the desktop, Android, iOS and web builds. Put your domain here; keep Slint out of this crate.
 
+mod recording;
+
+pub use recording::{
+    Recorder, RecorderError, Recording, RecordingError, RecordingSession, RecordingState,
+};
+
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -16,6 +22,9 @@ pub struct AppState {
     /// A free-text note, to demonstrate saving what the user typed.
     #[serde(default)]
     pub note: String,
+    /// Finished recordings, oldest first.
+    #[serde(default)]
+    pub recordings: Vec<Recording>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -177,9 +186,25 @@ mod tests {
         let state = AppState {
             launches: 3,
             note: "olá".into(),
+            recordings: vec![Recording {
+                id: "1000".into(),
+                file_name: "1000.wav".into(),
+                started_at_unix_ms: 1_000,
+                duration_ms: 2_500,
+            }],
         };
         store.save(&state).unwrap();
         assert_eq!(store.load().unwrap(), state);
+    }
+
+    #[test]
+    fn state_saved_before_recordings_existed_still_loads() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        fs::write(store.path(), r#"{"launches": 4, "note": "old"}"#).unwrap();
+        let state = store.load().unwrap();
+        assert_eq!(state.launches, 4);
+        assert!(state.recordings.is_empty());
     }
 
     #[test]
