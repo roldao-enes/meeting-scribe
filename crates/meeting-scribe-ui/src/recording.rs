@@ -112,6 +112,10 @@ pub(crate) fn wire<R: Recorder + 'static, P: Player + 'static>(
     ui.on_cancel_transcribe(move |id| this.cancel_transcribe(id.as_str()));
     let this = Rc::clone(&controller);
     ui.on_toggle_transcript(move |id| this.toggle_transcript(id.as_str()));
+    let this = Rc::clone(&controller);
+    ui.on_open_transcript(move |id| this.open_transcript(id.as_str()));
+    let this = Rc::clone(&controller);
+    ui.on_delete_recording(move |id| this.delete(id.as_str()));
 
     // Closing the window mid-recording keeps what was captured instead of leaving an unlisted file.
     let this = controller;
@@ -373,6 +377,65 @@ impl<R: Recorder + 'static, P: Player + 'static> Controller<R, P> {
         self.refresh(id);
     }
 
+    /// Opens the transcript file with whatever the OS uses for it.
+    fn open_transcript(&self, id: &str) {
+        let Some(recording) = self.find(id) else {
+            return;
+        };
+        let path = transcript_path(&self.dir, &recording);
+        if let Err(error) = open_with_os(&path) {
+            self.set_status(format!("Could not open the transcript: {error}"));
+        }
+    }
+
+    /// Deletes a recording together with its transcript.
+    fn delete(&self, id: &str) {
+        if self.work.borrow().contains_key(id) {
+            self.set_status("Cancel the transcription before deleting this recording.".into());
+            return;
+        }
+        let Some(recording) = self.find(id) else {
+            return;
+        };
+        if self.playing.borrow().as_deref() == Some(id) {
+            self.stop_playback();
+        }
+        // Drop it from the saved list first: a leftover file is harmless, a listed recording whose
+        // audio is gone is not.
+        let saved = self.store.load().and_then(|mut state| {
+            state.recordings.retain(|r| r.id != id);
+            self.store.save(&state)
+        });
+        if let Err(error) = saved {
+            self.set_status(format!("Could not delete the recording: {error}"));
+            return;
+        }
+        let mut failed = false;
+        for path in [
+            recording.path(&self.dir),
+            transcript_path(&self.dir, &recording),
+        ] {
+            match std::fs::remove_file(&path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => failed = true,
+            }
+        }
+        self.recordings.borrow_mut().retain(|r| r.id != id);
+        self.transcribed.borrow_mut().remove(id);
+        if self.expanded.borrow().as_deref() == Some(id) {
+            *self.expanded.borrow_mut() = None;
+        }
+        if let Some(index) = self.row_index(id) {
+            self.rows.remove(index);
+        }
+        self.set_status(if failed {
+            "Deleted, but some files could not be removed.".into()
+        } else {
+            "Recording deleted.".into()
+        });
+    }
+
     /// Called by the work timer: show what the worker reported since last time.
     fn work_tick(&self) {
         let events = self.service.borrow_mut().poll();
@@ -413,6 +476,28 @@ impl<R: Recorder + 'static, P: Player + 'static> Controller<R, P> {
             self.work_timer.stop();
         }
     }
+}
+
+/// Opens `path` in the default application of this OS.
+fn open_with_os(path: &std::path::Path) -> std::io::Result<()> {
+    use std::process::{Command, Stdio};
+    #[cfg(target_os = "macos")]
+    let mut command = Command::new("open");
+    #[cfg(target_os = "windows")]
+    let mut command = {
+        let mut c = Command::new("cmd");
+        c.args(["/C", "start", ""]);
+        c
+    };
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    let mut command = Command::new("xdg-open");
+    command
+        .arg(path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map(|_| ())
 }
 
 fn describe_progress(progress: Progress) -> (String, f32) {

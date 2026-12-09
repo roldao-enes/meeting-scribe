@@ -498,3 +498,26 @@ fn retrying_replaces_the_transcript_and_a_failed_retry_keeps_the_old_one() {
     assert_eq!(saved(), "run 3");
     assert_eq!(first_row(&ui).transcript, "[00:00] run 3");
 }
+
+#[test]
+fn deleting_a_recording_removes_its_audio_transcript_and_entry() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    saved_recording(&store, "a");
+    let recordings = dir.path().join("recordings");
+    std::fs::write(recordings.join("a.wav"), b"audio").unwrap();
+    std::fs::write(recordings.join("a.transcript.json"), b"{}").unwrap();
+    let (ui, store, _) = window_full(
+        dir.path(),
+        FakeRecorder { start_error: None },
+        FakeTranscriber::Says("olá"),
+    );
+
+    ui.invoke_delete_recording("a".into());
+
+    assert_eq!(ui.get_recordings().row_count(), 0);
+    assert!(!recordings.join("a.wav").exists());
+    assert!(!recordings.join("a.transcript.json").exists());
+    assert!(store.load().unwrap().recordings.is_empty());
+    assert_eq!(ui.get_status(), "Recording deleted.");
+}
