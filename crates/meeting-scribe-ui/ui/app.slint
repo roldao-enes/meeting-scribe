@@ -1,44 +1,300 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-import { Button, LineEdit, VerticalBox } from "std-widgets.slint";
+import { Palette, ScrollView } from "std-widgets.slint";
+
+export struct RecordingRow {
+    id: string,
+    title: string,
+    /// The length, or "position / length" while playing.
+    detail: string,
+    playing: bool,
+    /// 0..1, how far playback is.
+    progress: float,
+}
+
+// The look of the app. Follows the system's light/dark choice.
+global Theme {
+    in property <bool> dark: Palette.color-scheme == ColorScheme.dark;
+    out property <color> background: dark ? #0f1115 : #f4f5f7;
+    out property <color> surface: dark ? #1a1d23 : #ffffff;
+    out property <color> surface-hover: dark ? #232730 : #eef0f4;
+    out property <color> border: dark ? #2a2e37 : #e1e4ea;
+    out property <color> text: dark ? #f2f3f5 : #14161a;
+    out property <color> muted: dark ? #9aa1ad : #636b78;
+    out property <color> accent: #2b5fd9;
+    out property <color> record: #e5484d;
+}
+
+component IconButton inherits Rectangle {
+    in property <bool> active;
+    in property <bool> enabled: true;
+    in property <string> label;
+    callback clicked();
+    width: 40px;
+    height: 40px;
+    border-radius: 20px;
+    background: !root.enabled ? Theme.surface-hover : root.active ? Theme.accent : touch.has-hover ? Theme.accent.with-alpha(0.25) : Theme.accent.with-alpha(0.14);
+    animate background { duration: 120ms; }
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-enabled: root.enabled;
+    accessible-action-default => { if (root.enabled) { root.clicked(); } }
+    @children
+    touch := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+/// A play triangle or a pause symbol, drawn so no icon font is needed.
+component PlayGlyph inherits Rectangle {
+    in property <bool> pause;
+    in property <color> tint;
+    width: 14px;
+    height: 14px;
+    if !root.pause: Path {
+        width: 100%;
+        height: 100%;
+        viewbox-width: 10;
+        viewbox-height: 12;
+        fill: root.tint;
+        MoveTo { x: 1; y: 0; }
+        LineTo { x: 10; y: 6; }
+        LineTo { x: 1; y: 12; }
+        Close {}
+    }
+    if root.pause: HorizontalLayout {
+        spacing: 4px;
+        alignment: center;
+        Rectangle { width: 4px; background: root.tint; border-radius: 1px; }
+        Rectangle { width: 4px; background: root.tint; border-radius: 1px; }
+    }
+}
+
+component RecordButton inherits Rectangle {
+    in property <bool> recording;
+    callback clicked();
+    width: 96px;
+    height: 96px;
+    accessible-role: button;
+    accessible-label: root.recording ? "Stop recording" : "Start recording";
+    accessible-description: root.recording ? "Stops and saves the recording" : "Starts recording the microphone";
+    accessible-action-default => { root.clicked(); }
+
+    // A soft halo that breathes while recording.
+    property <float> pulse: 0;
+    states [
+        live when root.recording: {
+            pulse: 1;
+            in { animate pulse { duration: 900ms; easing: ease-in-out; iteration-count: -1; direction: alternate; } }
+        }
+    ]
+    Rectangle {
+        width: 96px + 16px * root.pulse;
+        height: self.width;
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        border-radius: self.width / 2;
+        background: Theme.record.with-alpha(0.18 * root.pulse);
+    }
+    Rectangle {
+        width: 84px;
+        height: 84px;
+        x: 6px;
+        y: 6px;
+        border-radius: 42px;
+        border-width: 3px;
+        border-color: touch.has-hover ? Theme.record : Theme.record.with-alpha(0.7);
+        animate border-color { duration: 120ms; }
+    }
+    // A dot when idle; it squares off into a stop symbol while recording.
+    Rectangle {
+        width: root.recording ? 30px : 62px;
+        height: self.width;
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        border-radius: root.recording ? 7px : self.width / 2;
+        background: Theme.record;
+        animate width, border-radius { duration: 180ms; easing: ease-out; }
+    }
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+component RecordingCard inherits Rectangle {
+    in property <RecordingRow> data;
+    in property <bool> can-play;
+    callback toggle-play();
+    background: touch.has-hover ? Theme.surface-hover : Theme.surface;
+    border-radius: 14px;
+    border-width: 1px;
+    border-color: root.data.playing ? Theme.accent.with-alpha(0.6) : Theme.border;
+    animate background, border-color { duration: 120ms; }
+    touch := TouchArea { }
+
+    VerticalLayout {
+        padding: 12px;
+        padding-left: 14px;
+        spacing: 10px;
+        HorizontalLayout {
+            spacing: 12px;
+            IconButton {
+                active: root.data.playing;
+                enabled: root.can-play;
+                label: root.data.playing ? "Pause recording from \{root.data.title}" : "Play recording from \{root.data.title}";
+                clicked => { root.toggle-play(); }
+                PlayGlyph {
+                    pause: root.data.playing;
+                    tint: root.data.playing ? white : Theme.accent;
+                }
+            }
+            VerticalLayout {
+                horizontal-stretch: 1;
+                alignment: center;
+                Text {
+                    text: root.data.title;
+                    color: Theme.text;
+                    font-size: 15px;
+                    font-weight: 600;
+                    overflow: elide;
+                }
+                Text {
+                    text: root.data.detail;
+                    color: Theme.muted;
+                    font-size: 13px;
+                    overflow: elide;
+                }
+            }
+            Rectangle {
+                width: 92px;
+                height: 32px;
+                y: (parent.height - self.height) / 2;
+                border-radius: 16px;
+                border-width: 1px;
+                border-color: Theme.border;
+                accessible-role: button;
+                accessible-label: "Transcribe";
+                accessible-description: "Transcription is not available yet";
+                accessible-enabled: false;
+                Text {
+                    text: "Transcribe";
+                    color: Theme.muted.with-alpha(0.7);
+                    font-size: 13px;
+                }
+            }
+        }
+        if root.data.playing: Rectangle {
+            height: 4px;
+            border-radius: 2px;
+            background: Theme.border;
+            Rectangle {
+                x: 0;
+                width: parent.width * clamp(root.data.progress, 0, 1);
+                height: parent.height;
+                border-radius: 2px;
+                background: Theme.accent;
+            }
+        }
+    }
+}
 
 export component MainWindow inherits Window {
     title: "Meeting Scribe";
-    preferred-width: 420px;
-    preferred-height: 360px;
-    min-width: 320px;
+    preferred-width: 460px;
+    preferred-height: 700px;
+    min-width: 340px;
+    min-height: 520px;
+    background: Theme.background;
 
-    in property <int> launches;
     in property <string> status;
-    in-out property <string> note;
-    callback save(string);
+    in property <bool> recording;
+    in property <string> elapsed;
+    in property <[RecordingRow]> recordings;
+    callback toggle-recording();
+    callback toggle-play(string);
 
-    VerticalBox {
-        alignment: start;
-        spacing: 12px;
-        padding: 20px;
+    VerticalLayout {
+        padding-left: 20px;
+        padding-right: 20px;
+        padding-top: 24px;
+        spacing: 0px;
 
+        // Recorder
+        VerticalLayout {
+            alignment: center;
+            spacing: 14px;
+            padding-bottom: 20px;
+            Text {
+                text: "Meeting Scribe";
+                color: Theme.muted;
+                font-size: 14px;
+                font-weight: 600;
+                horizontal-alignment: center;
+                accessible-role: none;
+            }
+            Text {
+                text: root.recording ? root.elapsed : "00:00";
+                color: root.recording ? Theme.text : Theme.muted;
+                font-size: 56px;
+                font-weight: 300;
+                horizontal-alignment: center;
+                accessible-label: "Recording time";
+            }
+            HorizontalLayout {
+                alignment: center;
+                RecordButton {
+                    recording: root.recording;
+                    clicked => { root.toggle-recording(); }
+                }
+            }
+            Text {
+                text: root.recording ? "Recording… tap to stop and save" : "Tap to start recording";
+                color: Theme.muted;
+                font-size: 13px;
+                horizontal-alignment: center;
+            }
+            status-text := Text {
+                text: root.status;
+                color: Theme.muted;
+                font-size: 13px;
+                wrap: word-wrap;
+                horizontal-alignment: center;
+            }
+        }
+
+        // Library
         Text {
-            text: "Meeting Scribe";
-            font-size: 28px;
+            text: "Recordings";
+            color: Theme.text;
+            font-size: 18px;
             font-weight: 700;
             accessible-role: none;
         }
-        Text {
-            text: "Started \{root.launches} time(s) on this device.";
-            wrap: word-wrap;
+        Rectangle { height: 10px; }
+        if root.recordings.length == 0: Rectangle {
+            vertical-stretch: 1;
+            Text {
+                text: "No recordings yet.\nYour meetings will appear here.";
+                color: Theme.muted;
+                font-size: 14px;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
         }
-        note-input := LineEdit {
-            text <=> root.note;
-            placeholder-text: "Write a note";
-            accessible-label: "Note";
-        }
-        save-button := Button {
-            text: "Save note";
-            clicked => { root.save(note-input.text); }
-        }
-        status-text := Text {
-            text: root.status;
-            wrap: word-wrap;
+        if root.recordings.length > 0: ScrollView {
+            vertical-stretch: 1;
+            min-height: 120px;
+            VerticalLayout {
+                spacing: 10px;
+                padding-bottom: 20px;
+                for row in root.recordings: RecordingCard {
+                    data: row;
+                    can-play: !root.recording;
+                    toggle-play => { root.toggle-play(row.id); }
+                }
+            }
         }
     }
 }

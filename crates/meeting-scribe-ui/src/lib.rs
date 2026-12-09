@@ -2,10 +2,11 @@
 //! The Slint UI and the entry points for each platform. Logic belongs in `meeting-scribe-core`;
 //! this crate only wires it to widgets.
 
-use meeting_scribe_core::{AppState, Store};
+use meeting_scribe_core::{Player, Recorder, Store};
 use slint::ComponentHandle;
-#[cfg(not(target_arch = "wasm32"))]
 use std::path::PathBuf;
+
+mod recording;
 
 slint::include_modules!();
 
@@ -17,34 +18,91 @@ pub enum Error {
     Ui(String),
 }
 
-/// Builds the window, bound to the data stored in `data_dir`. Separate from [`run`] so tests can
-/// drive it with a headless backend.
+/// Builds the window, bound to the data stored in `data_dir`, using this platform's microphone.
+/// Separate from [`run`] so tests can drive it with a headless backend.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn build_window(data_dir: PathBuf) -> Result<MainWindow, Error> {
-    build_window_with(Store::open(data_dir)?)
+    let recordings = data_dir.join("recordings");
+    build_window_with(
+        Store::open(data_dir)?,
+        default_recorder(),
+        default_player(),
+        recordings,
+    )
 }
 
-/// Builds the window on any [`Store`]: the one place UI and logic are wired together.
-pub fn build_window_with(store: Store) -> Result<MainWindow, Error> {
+/// Builds the window on any [`Store`], [`Recorder`] and [`Player`], keeping audio files in
+/// `recordings_dir`: the one place UI and logic are wired together.
+pub fn build_window_with(
+    store: Store,
+    recorder: impl Recorder + 'static,
+    player: impl Player + 'static,
+    recordings_dir: impl Into<PathBuf>,
+) -> Result<MainWindow, Error> {
     let state = store.record_launch()?;
     let ui = MainWindow::new().map_err(|e| Error::Ui(e.to_string()))?;
-    ui.set_launches(i32::try_from(state.launches).unwrap_or(i32::MAX));
-    ui.set_note(state.note.clone().into());
-
-    let weak = ui.as_weak();
-    ui.on_save(move |note| {
-        let result = store.save(&AppState {
-            note: note.to_string(),
-            ..store.load().unwrap_or_default()
-        });
-        if let Some(ui) = weak.upgrade() {
-            ui.set_status(match result {
-                Ok(()) => "Saved".into(),
-                Err(error) => format!("Could not save: {error}").into(),
-            });
-        }
-    });
+    recording::wire(
+        &ui,
+        store,
+        recorder,
+        player,
+        recordings_dir.into(),
+        &state.recordings,
+    );
     Ok(ui)
+}
+
+/// The microphone recorder for this platform.
+#[cfg(not(any(target_os = "android", target_os = "ios", target_arch = "wasm32")))]
+fn default_recorder() -> impl Recorder + 'static {
+    meeting_scribe_audio::CpalRecorder::new()
+}
+
+/// The speakers for this platform.
+#[cfg(not(any(target_os = "android", target_os = "ios", target_arch = "wasm32")))]
+fn default_player() -> impl Player + 'static {
+    meeting_scribe_audio::CpalPlayer::new()
+}
+
+/// Android and iOS have no audio output plumbing yet either.
+#[cfg(any(target_os = "android", target_os = "ios"))]
+fn default_player() -> impl Player + 'static {
+    struct Unavailable;
+    impl Player for Unavailable {
+        fn play(&mut self, _: &std::path::Path) -> Result<(), meeting_scribe_core::PlayerError> {
+            Err(meeting_scribe_core::PlayerError::Failed(
+                "playback is not available on this platform yet".into(),
+            ))
+        }
+        fn stop(&mut self) {}
+        fn is_playing(&self) -> bool {
+            false
+        }
+        fn position(&self) -> std::time::Duration {
+            std::time::Duration::ZERO
+        }
+    }
+    Unavailable
+}
+
+/// Android and iOS need their own permission prompt and audio plumbing, which does not exist yet.
+/// Until it does, the window works but pressing Record explains why nothing happens.
+#[cfg(any(target_os = "android", target_os = "ios"))]
+fn default_recorder() -> impl Recorder + 'static {
+    struct Unavailable;
+    impl Recorder for Unavailable {
+        fn start(&mut self, _: &std::path::Path) -> Result<(), meeting_scribe_core::RecorderError> {
+            Err(meeting_scribe_core::RecorderError::Failed(
+                "recording is not available on this platform yet".into(),
+            ))
+        }
+        fn stop(&mut self) -> Result<std::time::Duration, meeting_scribe_core::RecorderError> {
+            Err(meeting_scribe_core::RecorderError::Failed(
+                "not recording".into(),
+            ))
+        }
+    }
+    Unavailable
 }
 
 #[cfg(not(target_arch = "wasm32"))]

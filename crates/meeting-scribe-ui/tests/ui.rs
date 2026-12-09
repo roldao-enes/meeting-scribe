@@ -1,19 +1,275 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Headless UI test: runs the real window against Slint's testing backend (no display needed).
+//! Headless UI tests: run the real window against Slint's testing backend (no display, no
+//! microphone needed; recording uses a fake recorder).
 #![cfg(not(any(target_os = "android", target_os = "ios")))]
 
+use std::path::Path;
+use std::time::Duration;
+
+use std::cell::RefCell;
+use std::rc::Rc;
+
+use meeting_scribe_core::{
+    AppState, Player, PlayerError, Recorder, RecorderError, Recording, Store,
+};
+use slint::{ComponentHandle, Model};
+
 #[test]
-fn saving_a_note_persists_it() {
+fn launches_are_counted_across_restarts() {
     i_slint_backend_testing::init_no_event_loop();
     let dir = tempfile::tempdir().unwrap();
 
-    let ui = meeting_scribe_ui::build_window(dir.path().into()).unwrap();
-    assert_eq!(ui.get_launches(), 1);
-    ui.invoke_save("hello".into());
-    assert_eq!(ui.get_status(), "Saved");
+    drop(meeting_scribe_ui::build_window(dir.path().into()).unwrap());
+    drop(meeting_scribe_ui::build_window(dir.path().into()).unwrap());
+    assert_eq!(Store::open(dir.path()).unwrap().load().unwrap().launches, 2);
+}
+
+/// Pretends to record: `start` can be told to fail, `stop` reports a fixed length.
+struct FakeRecorder {
+    start_error: Option<fn() -> RecorderError>,
+}
+
+impl Recorder for FakeRecorder {
+    fn start(&mut self, _path: &Path) -> Result<(), RecorderError> {
+        self.start_error.map_or(Ok(()), |make| Err(make()))
+    }
+
+    fn stop(&mut self) -> Result<Duration, RecorderError> {
+        Ok(Duration::from_secs(125))
+    }
+}
+
+/// What a [`FakePlayer`] was asked to do, shared with the test.
+#[derive(Default)]
+struct PlayerLog {
+    played: Vec<std::path::PathBuf>,
+    playing: bool,
+    fail: bool,
+}
+
+#[derive(Clone, Default)]
+struct FakePlayer(Rc<RefCell<PlayerLog>>);
+
+impl Player for FakePlayer {
+    fn play(&mut self, path: &Path) -> Result<(), PlayerError> {
+        let mut log = self.0.borrow_mut();
+        if log.fail {
+            return Err(PlayerError::NoOutputDevice);
+        }
+        log.played.push(path.to_owned());
+        log.playing = true;
+        Ok(())
+    }
+    fn stop(&mut self) {
+        self.0.borrow_mut().playing = false;
+    }
+    fn is_playing(&self) -> bool {
+        self.0.borrow().playing
+    }
+    fn position(&self) -> Duration {
+        Duration::from_secs(5)
+    }
+}
+
+thread_local! {
+    /// The testing backend can be installed once per thread, but a test may open several windows.
+    static BACKEND: () = i_slint_backend_testing::init_no_event_loop();
+}
+
+fn window(dir: &Path, recorder: FakeRecorder) -> (meeting_scribe_ui::MainWindow, Store) {
+    let (ui, store, _) = window_with_player(dir, recorder);
+    (ui, store)
+}
+
+fn window_with_player(
+    dir: &Path,
+    recorder: FakeRecorder,
+) -> (meeting_scribe_ui::MainWindow, Store, FakePlayer) {
+    BACKEND.with(|()| {});
+    let store = Store::open(dir).unwrap();
+    let player = FakePlayer::default();
+    let ui = meeting_scribe_ui::build_window_with(
+        store.clone(),
+        recorder,
+        player.clone(),
+        dir.join("recordings"),
+    )
+    .unwrap();
+    (ui, store, player)
+}
+
+fn saved_recording(store: &Store, id: &str) {
+    store
+        .save(&AppState {
+            recordings: vec![Recording {
+                id: id.into(),
+                file_name: format!("{id}.wav"),
+                started_at_unix_ms: 1_700_000_000_000,
+                duration_ms: 20_000,
+            }],
+            ..AppState::default()
+        })
+        .unwrap();
+}
+
+#[test]
+fn play_starts_the_right_file_and_a_second_press_stops_it() {
+    let dir = tempfile::tempdir().unwrap();
+    saved_recording(&Store::open(dir.path()).unwrap(), "a");
+    let (ui, _, player) = window_with_player(dir.path(), FakeRecorder { start_error: None });
+
+    ui.invoke_toggle_play("a".into());
+    let row = ui.get_recordings().row_data(0).unwrap();
+    assert!(row.playing);
+    assert_eq!(row.detail, "00:05 / 00:20");
+    assert_eq!(
+        player.0.borrow().played,
+        vec![dir.path().join("recordings").join("a.wav")]
+    );
+
+    ui.invoke_toggle_play("a".into());
+    let row = ui.get_recordings().row_data(0).unwrap();
+    assert!(!row.playing);
+    assert_eq!(row.detail, "00:20");
+    assert!(!player.0.borrow().playing);
+}
+
+#[test]
+fn a_playback_failure_is_shown_and_nothing_looks_playing() {
+    let dir = tempfile::tempdir().unwrap();
+    saved_recording(&Store::open(dir.path()).unwrap(), "a");
+    let (ui, _, player) = window_with_player(dir.path(), FakeRecorder { start_error: None });
+    player.0.borrow_mut().fail = true;
+
+    ui.invoke_toggle_play("a".into());
+    assert!(
+        ui.get_status().contains("Could not play"),
+        "{}",
+        ui.get_status()
+    );
+    assert!(!ui.get_recordings().row_data(0).unwrap().playing);
+}
+
+#[test]
+fn recording_stops_playback() {
+    let dir = tempfile::tempdir().unwrap();
+    saved_recording(&Store::open(dir.path()).unwrap(), "a");
+    let (ui, _, player) = window_with_player(dir.path(), FakeRecorder { start_error: None });
+
+    ui.invoke_toggle_play("a".into());
+    ui.invoke_toggle_recording();
+    assert!(!player.0.borrow().playing);
+    assert!(!ui.get_recordings().row_data(0).unwrap().playing);
+}
+
+#[test]
+fn a_new_recording_can_be_played_straight_away() {
+    let dir = tempfile::tempdir().unwrap();
+    let (ui, _, player) = window_with_player(dir.path(), FakeRecorder { start_error: None });
+    ui.invoke_toggle_recording();
+    ui.invoke_toggle_recording();
+
+    let id = ui.get_recordings().row_data(0).unwrap().id;
+    ui.invoke_toggle_play(id);
+    assert_eq!(player.0.borrow().played.len(), 1);
+}
+
+#[test]
+fn record_then_stop_lists_and_saves_the_recording() {
+    let dir = tempfile::tempdir().unwrap();
+    let (ui, store) = window(dir.path(), FakeRecorder { start_error: None });
+    assert!(!ui.get_recording());
+    assert_eq!(ui.get_recordings().row_count(), 0);
+
+    ui.invoke_toggle_recording();
+    assert!(ui.get_recording());
+    assert_eq!(ui.get_elapsed(), "00:00");
+
+    ui.invoke_toggle_recording();
+    assert!(!ui.get_recording());
+    assert_eq!(ui.get_status(), "Saved recording (02:05)");
+    assert_eq!(ui.get_recordings().row_count(), 1);
+    assert_eq!(ui.get_recordings().row_data(0).unwrap().detail, "02:05");
+
+    let saved = store.load().unwrap().recordings;
+    assert_eq!(saved.len(), 1);
+    assert_eq!(saved[0].duration_ms, 125_000);
+}
+
+#[test]
+fn newest_recording_is_listed_first_and_survives_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    let old = |id: &str, secs: u64| Recording {
+        id: id.into(),
+        file_name: format!("{id}.wav"),
+        started_at_unix_ms: 1_700_000_000_000,
+        duration_ms: secs * 1000,
+    };
+    store
+        .save(&AppState {
+            recordings: vec![old("a", 10), old("b", 20)],
+            ..AppState::default()
+        })
+        .unwrap();
+
+    let (ui, _) = window(dir.path(), FakeRecorder { start_error: None });
+    let rows = ui.get_recordings();
+    assert_eq!(rows.row_count(), 2);
+    assert_eq!(rows.row_data(0).unwrap().detail, "00:20"); // "b" is newer, so it is first
+    assert_eq!(rows.row_data(1).unwrap().detail, "00:10");
+
+    ui.invoke_toggle_recording();
+    ui.invoke_toggle_recording();
+    assert_eq!(ui.get_recordings().row_count(), 3);
+    assert_eq!(ui.get_recordings().row_data(0).unwrap().detail, "02:05"); // the new one on top
     drop(ui);
 
-    let ui = meeting_scribe_ui::build_window(dir.path().into()).unwrap();
-    assert_eq!(ui.get_launches(), 2);
-    assert_eq!(ui.get_note(), "hello");
+    let (ui, _) = window(dir.path(), FakeRecorder { start_error: None });
+    assert_eq!(ui.get_recordings().row_count(), 3);
+}
+
+#[test]
+fn a_failed_start_shows_why_and_records_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let (ui, store) = window(
+        dir.path(),
+        FakeRecorder {
+            start_error: Some(|| RecorderError::PermissionDenied),
+        },
+    );
+    ui.invoke_toggle_recording();
+    assert!(!ui.get_recording());
+    assert!(ui.get_status().contains("denied"), "{}", ui.get_status());
+    assert_eq!(ui.get_recordings().row_count(), 0);
+    assert!(store.load().unwrap().recordings.is_empty());
+
+    // Pressing again retries instead of being stuck.
+    ui.invoke_toggle_recording();
+    assert!(ui.get_status().contains("denied"));
+}
+
+#[test]
+fn no_microphone_gets_a_helpful_message() {
+    let dir = tempfile::tempdir().unwrap();
+    let (ui, _) = window(
+        dir.path(),
+        FakeRecorder {
+            start_error: Some(|| RecorderError::NoInputDevice),
+        },
+    );
+    ui.invoke_toggle_recording();
+    assert!(ui.get_status().contains("No microphone"));
+}
+
+#[test]
+fn closing_the_window_while_recording_saves_the_recording() {
+    let dir = tempfile::tempdir().unwrap();
+    let (ui, store) = window(dir.path(), FakeRecorder { start_error: None });
+    ui.invoke_toggle_recording();
+    assert!(ui.get_recording());
+
+    ui.window()
+        .dispatch_event(slint::platform::WindowEvent::CloseRequested);
+    assert_eq!(store.load().unwrap().recordings.len(), 1);
 }
