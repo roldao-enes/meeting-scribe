@@ -27,6 +27,9 @@ const CUT_TO: usize = 25 * SAMPLE_RATE as usize;
 /// The quietness of a cut point is judged over this much audio (0.8 s), so a brief gap between
 /// words never beats a real pause.
 const CUT_FRAME: usize = SAMPLE_RATE as usize * 4 / 5;
+/// Whisper caps the words it may write at a few per second of audio, which cuts a short real
+/// word ("Sim") off. Pieces shorter than this (1 s) are padded with silence before decoding.
+const MIN_DECODE: usize = SAMPLE_RATE as usize;
 /// Loudness is measured in blocks of 0.1 s.
 const BLOCK: usize = SAMPLE_RATE as usize / 10;
 /// A pause this many blocks long (1 s) separates two pieces of speech.
@@ -164,7 +167,7 @@ impl Engine {
                     continue;
                 };
                 let text = result.text.trim();
-                if !text.is_empty() {
+                if !text.is_empty() && !is_sound_annotation(text) {
                     out.push(Segment {
                         start_ms,
                         end_ms: start_ms + len_ms,
@@ -188,6 +191,13 @@ impl Engine {
         samples: &[f32],
         prior: &mut Option<String>,
     ) -> Option<OfflineRecognizerResult> {
+        let padded;
+        let samples = if samples.len() < MIN_DECODE {
+            padded = [samples, &vec![0.0; MIN_DECODE - samples.len()]].concat();
+            &padded
+        } else {
+            samples
+        };
         let decode = |language: Option<&str>| {
             let stream = self.recognizer.create_stream();
             // Ask for every language's probability, so the expected ones can be compared.
@@ -231,6 +241,22 @@ impl Engine {
         };
         VoiceActivityDetector::create(&config, 60.0).ok_or(SttError::Model)
     }
+}
+
+/// True when the text is only a sound description such as `(static`, `[Music]` or `[Aplausos]`:
+/// what Whisper writes for clicks, breaths and noise. Nothing outside brackets means nothing said.
+fn is_sound_annotation(text: &str) -> bool {
+    let mut inside = false;
+    let mut words = 0;
+    for c in text.chars() {
+        match c {
+            '(' | '[' => inside = true,
+            ')' | ']' => inside = false,
+            c if !inside && c.is_alphanumeric() => words += 1,
+            _ => {}
+        }
+    }
+    words == 0
 }
 
 /// True for digital silence or close to it (a muted microphone, the gap left by a cut).
@@ -353,6 +379,22 @@ mod tests {
                 }
             })
             .collect()
+    }
+
+    #[test]
+    fn sound_annotations_are_not_speech() {
+        for text in [
+            "(static",
+            "[Music]",
+            "[Aplausos]",
+            "(risos) [música]",
+            "...",
+        ] {
+            assert!(is_sound_annotation(text), "{text}");
+        }
+        for text in ["Sim.", "Ok (risos) vamos", "[Music] hello", "50"] {
+            assert!(!is_sound_annotation(text), "{text}");
+        }
     }
 
     #[test]
