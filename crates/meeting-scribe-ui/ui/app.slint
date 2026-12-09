@@ -1,19 +1,28 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-import { Button, LineEdit, VerticalBox } from "std-widgets.slint";
+import { Button, LineEdit, ListView, VerticalBox } from "std-widgets.slint";
+
+export struct RecordingRow {
+    title: string,
+    detail: string,
+}
 
 export component MainWindow inherits Window {
     title: "Meeting Scribe";
-    preferred-width: 420px;
-    preferred-height: 360px;
-    min-width: 320px;
+    preferred-width: 460px;
+    preferred-height: 620px;
+    min-width: 340px;
+    min-height: 480px;
 
     in property <int> launches;
     in property <string> status;
     in-out property <string> note;
+    in property <bool> recording;
+    in property <string> elapsed;
+    in property <[RecordingRow]> recordings;
     callback save(string);
+    callback toggle-recording();
 
     VerticalBox {
-        alignment: start;
         spacing: 12px;
         padding: 20px;
 
@@ -23,6 +32,60 @@ export component MainWindow inherits Window {
             font-weight: 700;
             accessible-role: none;
         }
+
+        HorizontalLayout {
+            alignment: start;
+            spacing: 16px;
+            record-button := Button {
+                text: root.recording ? "Stop" : "Record";
+                primary: root.recording;
+                accessible-description: root.recording ? "Stops and saves the recording" : "Starts recording the microphone";
+                clicked => { root.toggle-recording(); }
+            }
+            elapsed-text := Text {
+                text: root.recording ? root.elapsed : "";
+                font-size: 22px;
+                vertical-alignment: center;
+            }
+        }
+
+        status-text := Text {
+            text: root.status;
+            wrap: word-wrap;
+        }
+
+        Text {
+            text: "Recordings";
+            font-size: 18px;
+            font-weight: 600;
+            accessible-role: none;
+        }
+        ListView {
+            vertical-stretch: 1;
+            min-height: 120px;
+            for row in root.recordings: HorizontalLayout {
+                spacing: 8px;
+                padding-top: 4px;
+                padding-bottom: 4px;
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    Text {
+                        text: row.title;
+                        font-weight: 600;
+                    }
+                    Text {
+                        text: row.detail;
+                        opacity: 0.7;
+                    }
+                }
+                Button {
+                    text: "Transcribe";
+                    enabled: false;
+                    accessible-description: "Transcription is not available yet";
+                }
+            }
+        }
+
         Text {
             text: "Started \{root.launches} time(s) on this device.";
             wrap: word-wrap;
@@ -35,10 +98,6 @@ export component MainWindow inherits Window {
         save-button := Button {
             text: "Save note";
             clicked => { root.save(note-input.text); }
-        }
-        status-text := Text {
-            text: root.status;
-            wrap: word-wrap;
         }
     }
 }

@@ -2751,8 +2751,10 @@ dependencies = [
 name = "meeting-scribe-ui"
 version = "0.2.0"
 dependencies = [
+ "chrono",
  "directories",
  "i-slint-backend-testing",
+ "meeting-scribe-audio",
  "meeting-scribe-core",
  "slint",
  "slint-build",

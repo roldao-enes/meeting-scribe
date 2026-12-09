@@ -29,6 +29,18 @@ impl Recording {
     }
 }
 
+/// A duration as a clock reading: `07:05`, or `1:02:05` once it reaches an hour. Fractions of a
+/// second are dropped, so a running timer never shows a second that has not finished yet.
+pub fn format_clock(ms: u64) -> String {
+    let total = ms / 1000;
+    let (hours, minutes, seconds) = (total / 3600, total % 3600 / 60, total % 60);
+    if hours > 0 {
+        format!("{hours}:{minutes:02}:{seconds:02}")
+    } else {
+        format!("{minutes:02}:{seconds:02}")
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum RecorderError {
     #[error("no microphone found")]
@@ -183,6 +195,16 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let session = RecordingSession::new(recorder, dir.path().join("recordings"));
         (dir, session)
+    }
+
+    #[test]
+    fn clock_formatting() {
+        assert_eq!(format_clock(0), "00:00");
+        assert_eq!(format_clock(7_999), "00:07");
+        assert_eq!(format_clock(65_000), "01:05");
+        assert_eq!(format_clock(3_599_999), "59:59");
+        assert_eq!(format_clock(3_600_000), "1:00:00");
+        assert_eq!(format_clock(3_725_000), "1:02:05");
     }
 
     #[test]

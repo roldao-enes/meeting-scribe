@@ -6,6 +6,7 @@ mod recording;
 
 pub use recording::{
     Recorder, RecorderError, Recording, RecordingError, RecordingSession, RecordingState,
+    format_clock,
 };
 
 use std::fs;
