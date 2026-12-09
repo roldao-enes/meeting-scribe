@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <!-- Remove INTERNET if the app never uses the network. -->
+    <uses-permission android:name="android.permission.INTERNET" />
+    <application android:label="Meeting Scribe" android:hasCode="false" android:theme="@android:style/Theme.Material.Light.NoActionBar">
+        <activity
+            android:name="android.app.NativeActivity"
+            android:configChanges="orientation|screenSize|keyboardHidden|uiMode"
+            android:exported="true">
+            <meta-data android:name="android.app.lib_name" android:value="meeting_scribe_ui" />
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>

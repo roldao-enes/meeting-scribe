@@ -1,0 +1,22 @@
+/target
+/dist
+
+# Local data and secrets
+.env
+.env.*
+.local
+tmp
+
+# Editors
+.fleet
+.idea
+.vscode
+
+# Platform specific
+.DS_Store
+/android/.gradle/
+/android/app/build/
+/android/app/src/main/jniLibs/
+/ios/build/
+/ios/*.xcodeproj
+*.xcuserstate

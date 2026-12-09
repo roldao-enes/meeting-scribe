@@ -1,0 +1,44 @@
+#!/usr/bin/env bash
+# One entry point for every routine task, for humans and agents alike.  ./dev help
+set -euo pipefail
+cd "$(dirname "$0")"
+source scripts/lib.sh
+
+cmd="${1:-help}"; shift || true
+case "$cmd" in
+  doctor)   exec scripts/doctor.sh ;;
+  run)      exec cargo run -p "$APP_UI_CRATE" --bin "$APP_BIN" -- "$@" ;;
+  check)    scripts/ci/check-spdx.sh
+            cargo fmt --all --check
+            cargo clippy --workspace --all-targets --locked -- -D warnings
+            cargo test --workspace --locked
+            command -v cargo-deny >/dev/null && cargo deny check licenses || echo "(cargo-deny not installed: skipped licence check)" ;;
+  fix)      cargo fmt --all && cargo clippy --workspace --all-targets --fix --allow-dirty --allow-staged ;;
+  package)  case "$(uname -s)" in
+              Darwin) exec scripts/package-macos.sh ;;
+              Linux)  exec scripts/package-linux.sh ;;
+              *)      exec scripts/build-release.sh ;;
+            esac ;;
+  linux)    exec scripts/package-linux-docker.sh ;;
+  android)  exec scripts/android.sh "$@" ;;
+  version)  echo "current: $APP_VERSION"
+            next="$(scripts/release/next-version.sh)"
+            echo "next:    ${next:-none (no fix/feat/breaking commits since the last release)}" ;;
+  hooks)    git config core.hooksPath .githooks && echo "commit hook enabled" ;;
+  help|*)   cat <<HELP
+$APP_DISPLAY_NAME ($APP_VERSION)
+
+  ./dev doctor                                     check which platforms this machine can build
+  ./dev run                                        run the desktop app
+  ./dev check                                      fmt + clippy + tests + licences (what CI runs)
+  ./dev fix                                        auto-format and apply clippy fixes
+  ./dev package                                    installer for this OS -> dist/
+  ./dev linux                                      Ubuntu .deb via Docker (from a Mac)
+  ./dev android [release]                          APK -> dist/android/
+  ./dev version                                    current and next release version
+  ./dev hooks                                      enable the Conventional Commits hook
+
+Releasing: merge a "feat:"/"fix:" commit to main. See docs/releasing.md.
+HELP
+  ;;
+esac

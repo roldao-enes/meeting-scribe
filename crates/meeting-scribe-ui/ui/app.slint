@@ -1,0 +1,44 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+import { Button, LineEdit, VerticalBox } from "std-widgets.slint";
+
+export component MainWindow inherits Window {
+    title: "Meeting Scribe";
+    preferred-width: 420px;
+    preferred-height: 360px;
+    min-width: 320px;
+
+    in property <int> launches;
+    in property <string> status;
+    in-out property <string> note;
+    callback save(string);
+
+    VerticalBox {
+        alignment: start;
+        spacing: 12px;
+        padding: 20px;
+
+        Text {
+            text: "Meeting Scribe";
+            font-size: 28px;
+            font-weight: 700;
+            accessible-role: none;
+        }
+        Text {
+            text: "Started \{root.launches} time(s) on this device.";
+            wrap: word-wrap;
+        }
+        note-input := LineEdit {
+            text <=> root.note;
+            placeholder-text: "Write a note";
+            accessible-label: "Note";
+        }
+        save-button := Button {
+            text: "Save note";
+            clicked => { root.save(note-input.text); }
+        }
+        status-text := Text {
+            text: root.status;
+            wrap: word-wrap;
+        }
+    }
+}

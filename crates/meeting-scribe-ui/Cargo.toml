@@ -1,0 +1,47 @@
+[package]
+name = "meeting-scribe-ui"
+version = "0.2.0"
+description = "Slint UI plus the desktop binary and the Android/iOS/web entry points"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+build = "build.rs"
+
+# One crate, four delivery shapes: a desktop executable (src/main.rs), an Android cdylib, an iOS
+# staticlib and a web WebAssembly module (all built from src/lib.rs).
+[lib]
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[[bin]]
+name = "meeting-scribe"
+path = "src/main.rs"
+
+# Slint's generated code and the mobile/web entry points contain `unsafe`, so this crate cannot use
+# the workspace's `forbid`. `deny` still stops hand-written unsafe code from sneaking in; the few
+# platform entry points opt in with an explicit `#[allow(unsafe_code)]`.
+[lints.rust]
+unsafe_code = "deny"
+
+[dependencies]
+meeting-scribe-core = { path = "../meeting-scribe-core" }
+slint.workspace = true
+thiserror = "2"
+
+[target.'cfg(not(any(target_os = "android", target_os = "ios", target_arch = "wasm32")))'.dependencies]
+slint = { workspace = true, features = ["backend-winit", "renderer-femtovg", "renderer-software", "software-renderer-systemfonts"] }
+directories = "6"
+
+[target.'cfg(target_os = "android")'.dependencies]
+slint = { workspace = true, features = ["backend-android-activity-06", "renderer-software"] }
+
+[target.'cfg(target_os = "ios")'.dependencies]
+slint = { workspace = true, features = ["backend-winit", "renderer-software"] }
+
+
+[build-dependencies]
+slint-build.workspace = true
+
+[dev-dependencies]
+i-slint-backend-testing = { version = "=1.19.0", features = ["renderer-software"] }
+tempfile = "3"

@@ -1,0 +1,22 @@
+[workspace]
+resolver = "2"
+members = ["crates/meeting-scribe-core", "crates/meeting-scribe-ui"]
+
+[workspace.package]
+edition = "2024"
+rust-version = "1.90"
+license = "GPL-3.0-or-later"
+publish = false
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.dependencies]
+# Pinned exactly: Slint minor releases can change generated code. Bump deliberately.
+slint = { version = "=1.19.0", default-features = false, features = ["std", "compat-1-2", "accessibility"] }
+slint-build = "=1.19.0"
+
+# Release builds are what people download: smaller, one file, no debug symbols.
+[profile.release]
+lto = "thin"
+strip = "symbols"
