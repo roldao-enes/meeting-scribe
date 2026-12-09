@@ -9,7 +9,7 @@ use meeting_scribe_core::{Progress, TranscribeError, Transcriber, TranscriptSegm
 use crate::{Engine, SttError, ensure_models};
 
 /// Subfolder of the models directory, named for the model so a different one never mixes in.
-const MODEL_DIR: &str = "whisper-small";
+const MODEL_DIR: &str = "parakeet-tdt-v3";
 
 pub struct SherpaTranscriber {
     models_dir: PathBuf,
@@ -35,8 +35,7 @@ impl SherpaTranscriber {
                 progress(Progress::PreparingModel(f))
             })
             .map_err(convert)?;
-            // Meetings are in Portuguese or English, possibly mixed.
-            self.engine = Some(Engine::new(&files, &["pt", "en"], threads()).map_err(convert)?);
+            self.engine = Some(Engine::new(&files, threads()).map_err(convert)?);
         }
         Ok(self.engine.as_ref().expect("just loaded"))
     }
@@ -61,7 +60,6 @@ impl Transcriber for SherpaTranscriber {
                 start_ms: s.start_ms,
                 end_ms: s.end_ms,
                 text: s.text,
-                lang: s.lang,
             })
             .collect())
     }

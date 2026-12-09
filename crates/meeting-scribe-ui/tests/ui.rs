@@ -93,7 +93,6 @@ impl Transcriber for FakeTranscriber {
                     start_ms: 3_000,
                     end_ms: 4_000,
                     text: text.into(),
-                    lang: "pt".into(),
                 }])
             }
             Self::Fails => Err(TranscribeError::Model("no network".into())),
@@ -124,7 +123,6 @@ impl Transcriber for Sequence {
             start_ms: 0,
             end_ms: 1_000,
             text: format!("run {}", self.0),
-            lang: "pt".into(),
         }])
     }
 }

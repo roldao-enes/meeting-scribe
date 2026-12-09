@@ -22,9 +22,6 @@ pub struct TranscriptSegment {
     pub start_ms: u64,
     pub end_ms: u64,
     pub text: String,
-    /// The language the engine reported for this stretch, e.g. `pt` or `en`.
-    #[serde(default)]
-    pub lang: String,
 }
 
 /// The text of a whole recording.
@@ -251,7 +248,6 @@ mod tests {
                         start_ms: 65_000,
                         end_ms: 70_000,
                         text: text.into(),
-                        lang: "pt".into(),
                     }])
                 }
                 Behaviour::Fail => Err(TranscribeError::Model("offline".into())),
@@ -302,7 +298,6 @@ mod tests {
         assert_eq!(service.active(), None);
         let transcript = load_transcript(&out).unwrap();
         assert_eq!(transcript.to_text(), "[01:05] olá a todos");
-        assert_eq!(transcript.segments[0].lang, "pt");
     }
 
     #[test]
@@ -381,13 +376,24 @@ mod tests {
                 start_ms: 0,
                 end_ms: 1,
                 text: "a".into(),
-                lang: String::new(),
             }],
         };
         save_transcript(&path, &transcript).unwrap();
         assert_eq!(load_transcript(&path).unwrap(), transcript);
         fs::write(&path, "{nope").unwrap();
         assert!(load_transcript(&path).is_err());
+    }
+
+    #[test]
+    fn transcripts_saved_with_a_language_field_still_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.json");
+        fs::write(
+            &path,
+            r#"{"segments":[{"start_ms":0,"end_ms":5,"text":"olá","lang":"pt"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(load_transcript(&path).unwrap().to_text(), "[00:00] olá");
     }
 
     #[test]

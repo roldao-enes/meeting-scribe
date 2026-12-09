@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Fetches the speech models on first use instead of bundling about 380 MB in the app. Every file
+//! Fetches the speech models on first use instead of bundling about 670 MB in the app. Every file
 //! is checked against a pinned SHA-256 before it is used, so a corrupted or tampered download
 //! is rejected.
 
@@ -18,25 +18,44 @@ struct Remote {
     sha256: &'static str,
 }
 
-/// Whisper "small" (multilingual, int8; "base" misread real European Portuguese) in sherpa-onnx's layout, and the Silero voice detector.
-const FILES: [Remote; 4] = [
+/// NVIDIA Parakeet TDT 0.6B v3 (CC-BY-4.0, int8) in sherpa-onnx's layout, and the Silero voice
+/// detector. Whisper small was tried first but misheard and clipped real European Portuguese.
+const FILES: [Remote; 5] = [
     Remote {
-        name: "small-encoder.int8.onnx",
-        url: "https://huggingface.co/csukuangfj/sherpa-onnx-whisper-small/resolve/main/small-encoder.int8.onnx",
-        bytes: 112_442_483,
-        sha256: "4cbe7b22fa9026b843b60a68640c747de05bafb1a11b57edc0e66c232d9f33a9",
+        name: "encoder.int8.onnx",
+        url: concat!(
+            "https://huggingface.co/csukuangfj/sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8/resolve/main/",
+            "encoder.int8.onnx"
+        ),
+        bytes: 652_282_294,
+        sha256: "1afbe69c1ffdabee94755f42e4daf1d93549131a3da11356bda84fcef0f2c479",
     },
     Remote {
-        name: "small-decoder.int8.onnx",
-        url: "https://huggingface.co/csukuangfj/sherpa-onnx-whisper-small/resolve/main/small-decoder.int8.onnx",
-        bytes: 262_226_114,
-        sha256: "acad50b5c782696e91b55914cc5ab4f756f1532f76e22aa6fc615f39fb69a8ee",
+        name: "decoder.int8.onnx",
+        url: concat!(
+            "https://huggingface.co/csukuangfj/sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8/resolve/main/",
+            "decoder.int8.onnx"
+        ),
+        bytes: 11_845_274,
+        sha256: "0222a86147299d4dee90edf95b6d13827edb42ad8b7c9cf0b2582f030937c0b5",
     },
     Remote {
-        name: "small-tokens.txt",
-        url: "https://huggingface.co/csukuangfj/sherpa-onnx-whisper-small/resolve/main/small-tokens.txt",
-        bytes: 816_730,
-        sha256: "b34b360dbb493e781e479794586d661700670d65564001f23024971d1f2fa126",
+        name: "joiner.int8.onnx",
+        url: concat!(
+            "https://huggingface.co/csukuangfj/sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8/resolve/main/",
+            "joiner.int8.onnx"
+        ),
+        bytes: 6_355_277,
+        sha256: "cbd02f3696e9944970111fb439d9c3fd365a80374565f13f2b9c7007d253fc98",
+    },
+    Remote {
+        name: "tokens.txt",
+        url: concat!(
+            "https://huggingface.co/csukuangfj/sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8/resolve/main/",
+            "tokens.txt"
+        ),
+        bytes: 93_939,
+        sha256: "d58544679ea4bc6ac563d1f545eb7d474bd6cfa467f0a6e2c1dc1c7d37e3c35d",
     },
     Remote {
         name: "silero_vad.onnx",
@@ -50,8 +69,9 @@ fn files_in(dir: &Path) -> ModelFiles {
     ModelFiles {
         encoder: dir.join(FILES[0].name),
         decoder: dir.join(FILES[1].name),
-        tokens: dir.join(FILES[2].name),
-        vad: dir.join(FILES[3].name),
+        joiner: dir.join(FILES[2].name),
+        tokens: dir.join(FILES[3].name),
+        vad: dir.join(FILES[4].name),
     }
 }
 
@@ -155,7 +175,7 @@ mod tests {
         assert!(!models_present(dir.path()));
     }
 
-    /// Needs the network (about 380 MB): `cargo test -p meeting-scribe-stt -- --ignored`.
+    /// Needs the network (about 670 MB): `cargo test -p meeting-scribe-stt -- --ignored`.
     #[test]
     #[ignore]
     fn downloads_and_verifies_the_real_models() {

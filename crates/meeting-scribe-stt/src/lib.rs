@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! On-device transcription: Silero VAD cuts the recording into speech segments, and a multilingual
-//! Whisper model (run by sherpa-onnx) turns each segment into text. The file is streamed in
+//! On-device transcription. Silero VAD cuts the recording into speech segments, and NVIDIA's
+//! Parakeet TDT v3 model (run by sherpa-onnx; 25 European languages including Portuguese and
+//! English, detected by the model itself) turns each segment into text. The file is streamed in
 //! chunks, so memory stays flat however long the meeting is.
 
 mod models;
@@ -12,35 +13,42 @@ pub use transcriber::SherpaTranscriber;
 use std::path::{Path, PathBuf};
 
 use sherpa_onnx::{
-    OfflineRecognizer, OfflineRecognizerConfig, OfflineRecognizerResult, SileroVadModelConfig,
+    OfflineRecognizer, OfflineRecognizerConfig, OfflineTransducerModelConfig, SileroVadModelConfig,
     VadModelConfig, VoiceActivityDetector,
 };
 
 const SAMPLE_RATE: i32 = 16_000;
-/// Silence fed to the VAD before the audio, so a recording that starts mid-word is not clipped.
-/// Whisper tends to transcribe only the first sentences of a long window, silently dropping the
-/// rest, and the VAD can emit segments of 28 s or more. Anything longer than this is cut at a pause.
+/// Silence fed to the VAD before the audio. A recording that opens straight into speech goes
+/// unnoticed by the VAD without it (it needs a moment to warm up): with 0.5 s a 24 s test clip
+/// lost its first words, with 1 s most came back, with 2 s all did.
+const LEAD_IN_SAMPLES: usize = SAMPLE_RATE as usize * 2;
+/// The VAD starts a segment a little after speech begins and ends it a little before it fades, which
+/// clips the first and last words. Each segment is decoded with this much audio around it (0.5 s
+/// before, 0.3 s after; the VAD only ends a segment after 0.5 s of silence, so it is quiet there).
+const PRE_ROLL: usize = SAMPLE_RATE as usize / 2;
+const POST_ROLL: usize = SAMPLE_RATE as usize * 3 / 10;
+/// How much of the most recent audio is kept to take that context from.
+const HISTORY: usize = 60 * SAMPLE_RATE as usize;
+/// The VAD can emit segments of 28 s or more. The model's cost grows quickly with the length it
+/// reads at once, so anything longer than this is cut at its quietest moment.
 const MAX_CHUNK: usize = 25 * SAMPLE_RATE as usize;
-/// Where in a long segment a cut may go: not so early that pieces are tiny, not past Whisper's window.
+/// Where in a long segment a cut may go: not so early that pieces are tiny.
 const CUT_FROM: usize = 10 * SAMPLE_RATE as usize;
 const CUT_TO: usize = 25 * SAMPLE_RATE as usize;
 /// The quietness of a cut point is judged over this much audio (0.8 s), so a brief gap between
 /// words never beats a real pause.
 const CUT_FRAME: usize = SAMPLE_RATE as usize * 4 / 5;
-/// Whisper caps the words it may write at a few per second of audio, which cuts a short real
-/// word ("Sim") off. Pieces shorter than this (1 s) are padded with silence before decoding.
-const MIN_DECODE: usize = SAMPLE_RATE as usize;
 /// Loudness is measured in blocks of 0.1 s.
 const BLOCK: usize = SAMPLE_RATE as usize / 10;
 /// A pause this many blocks long (1 s) separates two pieces of speech.
 const PAUSE_BLOCKS: usize = 10;
-const LEAD_IN_SAMPLES: usize = SAMPLE_RATE as usize / 2;
 
-/// Files that make up a Whisper model in sherpa-onnx's layout, plus the VAD model.
+/// The model files in sherpa-onnx's layout, plus the VAD model.
 #[derive(Debug, Clone)]
 pub struct ModelFiles {
     pub encoder: PathBuf,
     pub decoder: PathBuf,
+    pub joiner: PathBuf,
     pub tokens: PathBuf,
     pub vad: PathBuf,
 }
@@ -51,8 +59,6 @@ pub struct Segment {
     pub start_ms: u64,
     pub end_ms: u64,
     pub text: String,
-    /// Language the engine reports for this segment.
-    pub lang: String,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -67,33 +73,52 @@ pub enum SttError {
     Cancelled,
 }
 
+/// The most recent audio, addressed by its position since the start of the stream.
+struct History {
+    samples: Vec<f32>,
+    /// Stream position of `samples[0]`.
+    start: usize,
+}
+
+impl History {
+    fn push(&mut self, chunk: &[f32]) {
+        self.samples.extend_from_slice(chunk);
+        if self.samples.len() > 2 * HISTORY {
+            let drop = self.samples.len() - HISTORY;
+            self.samples.drain(..drop);
+            self.start += drop;
+        }
+    }
+
+    /// The audio between two stream positions, as far as it is still kept.
+    fn get(&self, from: usize, to: usize) -> (usize, &[f32]) {
+        let from = from.max(self.start);
+        let end = self.start + self.samples.len();
+        let to = to.clamp(from, end);
+        (from, &self.samples[from - self.start..to - self.start])
+    }
+}
+
 pub struct Engine {
     recognizer: OfflineRecognizer,
     vad: PathBuf,
-    /// The languages meetings are held in. Whisper's guess can land on anything (a short noisy
-    /// segment was once read as Russian), so a guess outside this list is redone in one of them.
-    languages: Vec<String>,
 }
 
-/// If the best allowed language is less likely than this, trust the language of the speech before.
-const WEAK_GUESS: f32 = 0.2;
-
 impl Engine {
-    /// `languages`: the language codes to expect, e.g. `["pt", "en"]`. One code forces it; several
-    /// let Whisper pick between them per segment; empty means anything.
-    pub fn new(files: &ModelFiles, languages: &[&str], threads: i32) -> Result<Self, SttError> {
+    pub fn new(files: &ModelFiles, threads: i32) -> Result<Self, SttError> {
         let mut config = OfflineRecognizerConfig::default();
-        config.model_config.whisper.encoder = Some(path_str(&files.encoder));
-        config.model_config.whisper.decoder = Some(path_str(&files.decoder));
-        config.model_config.whisper.language = Some(String::new());
-        config.model_config.whisper.task = Some("transcribe".into());
+        config.model_config.transducer = OfflineTransducerModelConfig {
+            encoder: Some(path_str(&files.encoder)),
+            decoder: Some(path_str(&files.decoder)),
+            joiner: Some(path_str(&files.joiner)),
+        };
         config.model_config.tokens = Some(path_str(&files.tokens));
+        config.model_config.model_type = Some("nemo_transducer".into());
         config.model_config.num_threads = threads;
         let recognizer = OfflineRecognizer::create(&config).ok_or(SttError::Model)?;
         Ok(Self {
             recognizer,
             vad: files.vad.clone(),
-            languages: languages.iter().map(|l| (*l).to_owned()).collect(),
         })
     }
 
@@ -119,9 +144,12 @@ impl Engine {
         let vad = self.new_vad()?;
         let mut segments = Vec::new();
         let mut done = 0u32;
-        let mut prior: Option<String> = None;
         // Speech that starts at the very first sample is clipped by the VAD, so give it a lead-in.
         vad.accept_waveform(&[0.0; LEAD_IN_SAMPLES]);
+        let mut history = History {
+            samples: vec![0.0; LEAD_IN_SAMPLES],
+            start: 0,
+        };
         let mut chunk = Vec::with_capacity(SAMPLE_RATE as usize);
         let mut samples = reader.samples::<i16>();
         loop {
@@ -138,42 +166,48 @@ impl Engine {
             }
             done += chunk.len() as u32;
             vad.accept_waveform(&chunk);
-            self.drain(&vad, &mut segments, &mut prior, &mut || {
+            history.push(&chunk);
+            self.drain(&vad, &history, &mut segments, &mut || {
                 progress(done as f32 / total)
             })?;
         }
         vad.flush();
-        self.drain(&vad, &mut segments, &mut prior, &mut || progress(1.0))?;
+        self.drain(&vad, &history, &mut segments, &mut || progress(1.0))?;
         Ok(segments)
     }
 
     fn drain(
         &self,
         vad: &VoiceActivityDetector,
+        history: &History,
         out: &mut Vec<Segment>,
-        prior: &mut Option<String>,
         progress: &mut dyn FnMut() -> bool,
     ) -> Result<(), SttError> {
         while let Some(segment) = vad.front() {
-            let origin = (segment.start() - LEAD_IN_SAMPLES as i64).max(0) as u64;
-            for (offset, chunk) in split_at_pauses(segment.samples()) {
+            let begin = usize::try_from(segment.start()).unwrap_or(0);
+            let end = begin + usize::try_from(segment.n()).unwrap_or(0);
+            let (from, audio) = history.get(begin.saturating_sub(PRE_ROLL), end + POST_ROLL);
+            // Positions in the stream include the lead-in; times in the recording do not.
+            let origin = from.saturating_sub(LEAD_IN_SAMPLES) as u64;
+            for (offset, chunk) in split_at_pauses(audio) {
+                // A piece that is only the silence around a pause has nothing to transcribe.
+                if is_silent(chunk) {
+                    continue;
+                }
                 let start_ms = (origin + offset as u64) * 1000 / SAMPLE_RATE as u64;
                 let len_ms = chunk.len() as u64 * 1000 / SAMPLE_RATE as u64;
-                // A piece that is only the silence around a pause would just invite hallucinations.
-                let Some(result) = (!is_silent(chunk))
-                    .then(|| self.recognize(chunk, prior))
-                    .flatten()
-                else {
-                    continue;
-                };
-                let text = result.text.trim();
-                if !text.is_empty() && !is_sound_annotation(text) {
-                    out.push(Segment {
-                        start_ms,
-                        end_ms: start_ms + len_ms,
-                        text: text.to_owned(),
-                        lang: result.lang,
-                    });
+                let stream = self.recognizer.create_stream();
+                stream.accept_waveform(SAMPLE_RATE, chunk);
+                self.recognizer.decode(&stream);
+                if let Some(result) = stream.get_result() {
+                    let text = result.text.trim();
+                    if !text.is_empty() {
+                        out.push(Segment {
+                            start_ms,
+                            end_ms: start_ms + len_ms,
+                            text: text.to_owned(),
+                        });
+                    }
                 }
                 if !progress() {
                     return Err(SttError::Cancelled);
@@ -185,54 +219,15 @@ impl Engine {
         Ok(())
     }
 
-    /// Decodes one segment in one of the expected languages.
-    fn recognize(
-        &self,
-        samples: &[f32],
-        prior: &mut Option<String>,
-    ) -> Option<OfflineRecognizerResult> {
-        let padded;
-        let samples = if samples.len() < MIN_DECODE {
-            padded = [samples, &vec![0.0; MIN_DECODE - samples.len()]].concat();
-            &padded
-        } else {
-            samples
-        };
-        let decode = |language: Option<&str>| {
-            let stream = self.recognizer.create_stream();
-            // Ask for every language's probability, so the expected ones can be compared.
-            stream.set_option("top_k_langs", "99");
-            if let Some(language) = language {
-                stream.set_option("language", language);
-            }
-            stream.accept_waveform(SAMPLE_RATE, samples);
-            self.recognizer.decode(&stream);
-            stream.get_result()
-        };
-        let forced = match self.languages.as_slice() {
-            [] => return decode(None),
-            [only] => return decode(Some(only)),
-            _ => None,
-        };
-        let first = decode(forced)?;
-        let chosen = choose_language(&self.languages, &first, prior.as_deref());
-        *prior = Some(chosen.clone());
-        if chosen == first.lang {
-            Some(first)
-        } else {
-            decode(Some(&chosen))
-        }
-    }
-
     fn new_vad(&self) -> Result<VoiceActivityDetector, SttError> {
         let config = VadModelConfig {
             silero_vad: SileroVadModelConfig {
                 model: Some(path_str(&self.vad)),
-                threshold: 0.5,
+                // More sensitive than the 0.5 default, which missed soft word onsets.
+                threshold: 0.35,
                 min_silence_duration: 0.5,
                 min_speech_duration: 0.25,
                 window_size: 512,
-                // Whisper reads 30 s windows; stay under it.
                 max_speech_duration: 25.0,
             },
             sample_rate: SAMPLE_RATE,
@@ -243,32 +238,15 @@ impl Engine {
     }
 }
 
-/// True when the text is only a sound description such as `(static`, `[Music]` or `[Aplausos]`:
-/// what Whisper writes for clicks, breaths and noise. Nothing outside brackets means nothing said.
-fn is_sound_annotation(text: &str) -> bool {
-    let mut inside = false;
-    let mut words = 0;
-    for c in text.chars() {
-        match c {
-            '(' | '[' => inside = true,
-            ')' | ']' => inside = false,
-            c if !inside && c.is_alphanumeric() => words += 1,
-            _ => {}
-        }
-    }
-    words == 0
-}
-
 /// True for digital silence or close to it (a muted microphone, the gap left by a cut).
 fn is_silent(samples: &[f32]) -> bool {
     let energy = samples.iter().map(|s| s * s).sum::<f32>() / samples.len().max(1) as f32;
     energy.sqrt() < 1e-3
 }
 
-/// Cuts a segment into pieces Whisper will transcribe completely. It tends to transcribe only the
-/// first sentences of a window and silently drop the rest, which happens when the VAD fuses speech
-/// across a pause, or emits a segment of 28 s or more. So: cut at every real pause (a second or
-/// more of near silence), then cut anything still longer than [`MAX_CHUNK`] at its quietest moment.
+/// Cuts a segment into pieces of one thought each: at every real pause (a second or more of near
+/// silence, which the VAD sometimes fuses over), then anything still longer than [`MAX_CHUNK`] at its
+/// quietest moment. Short pieces keep memory low and give the transcript finer timestamps.
 /// Returns each piece with its offset in samples; together the pieces are exactly the input.
 fn split_at_pauses(samples: &[f32]) -> Vec<(usize, &[f32])> {
     let mut bounds = vec![0];
@@ -331,33 +309,6 @@ fn split_long<'a>(samples: &'a [f32], base: usize, out: &mut Vec<(usize, &'a [f3
     out.push((base + start, &samples[start..]));
 }
 
-/// Keeps Whisper's guess when it is an expected language; otherwise the most likely expected one,
-/// or the previous segment's when even that is a weak guess (noise, music, a cough).
-fn choose_language(
-    allowed: &[String],
-    result: &OfflineRecognizerResult,
-    prior: Option<&str>,
-) -> String {
-    if allowed.contains(&result.lang) {
-        return result.lang.clone();
-    }
-    let probability = |l: &str| {
-        result
-            .lang_probs
-            .iter()
-            .find(|p| p.lang == l)
-            .map_or(0.0, |p| p.prob)
-    };
-    let best = allowed
-        .iter()
-        .max_by(|a, b| probability(a).total_cmp(&probability(b)))
-        .expect("allowed has at least two entries here");
-    match prior {
-        Some(prior) if probability(best) < WEAK_GUESS => prior.to_owned(),
-        _ => best.clone(),
-    }
-}
-
 fn path_str(p: &Path) -> String {
     p.to_string_lossy().into_owned()
 }
@@ -382,22 +333,6 @@ mod tests {
     }
 
     #[test]
-    fn sound_annotations_are_not_speech() {
-        for text in [
-            "(static",
-            "[Music]",
-            "[Aplausos]",
-            "(risos) [música]",
-            "...",
-        ] {
-            assert!(is_sound_annotation(text), "{text}");
-        }
-        for text in ["Sim.", "Ok (risos) vamos", "[Music] hello", "50"] {
-            assert!(!is_sound_annotation(text), "{text}");
-        }
-    }
-
-    #[test]
     fn short_audio_is_left_whole() {
         let audio = speech(19.0, 0..0);
         let pieces = split_at_pauses(&audio);
@@ -408,7 +343,7 @@ mod tests {
 
     #[test]
     fn a_long_segment_is_cut_in_its_pause() {
-        // Two sentences with a 2 s pause, like the one Whisper half-transcribed.
+        // Two sentences with a 2 s pause, the kind the VAD sometimes fuses into one segment.
         let audio = speech(28.2, 20 * SR..22 * SR);
         let pieces = split_at_pauses(&audio);
         assert_eq!(pieces.len(), 2);
