@@ -2,7 +2,7 @@
 //! The Slint UI and the entry points for each platform. Logic belongs in `meeting-scribe-core`;
 //! this crate only wires it to widgets.
 
-use meeting_scribe_core::{AppState, Recorder, Store};
+use meeting_scribe_core::{Player, Recorder, Store};
 use slint::ComponentHandle;
 use std::path::PathBuf;
 
@@ -23,41 +23,32 @@ pub enum Error {
 #[cfg(not(target_arch = "wasm32"))]
 pub fn build_window(data_dir: PathBuf) -> Result<MainWindow, Error> {
     let recordings = data_dir.join("recordings");
-    build_window_with(Store::open(data_dir)?, default_recorder(), recordings)
+    build_window_with(
+        Store::open(data_dir)?,
+        default_recorder(),
+        default_player(),
+        recordings,
+    )
 }
 
-/// Builds the window on any [`Store`] and [`Recorder`], saving audio files in `recordings_dir`:
-/// the one place UI and logic are wired together.
+/// Builds the window on any [`Store`], [`Recorder`] and [`Player`], keeping audio files in
+/// `recordings_dir`: the one place UI and logic are wired together.
 pub fn build_window_with(
     store: Store,
     recorder: impl Recorder + 'static,
+    player: impl Player + 'static,
     recordings_dir: impl Into<PathBuf>,
 ) -> Result<MainWindow, Error> {
     let state = store.record_launch()?;
     let ui = MainWindow::new().map_err(|e| Error::Ui(e.to_string()))?;
-    ui.set_launches(i32::try_from(state.launches).unwrap_or(i32::MAX));
-    ui.set_note(state.note.clone().into());
     recording::wire(
         &ui,
-        store.clone(),
+        store,
         recorder,
+        player,
         recordings_dir.into(),
         &state.recordings,
     );
-
-    let weak = ui.as_weak();
-    ui.on_save(move |note| {
-        let result = store.save(&AppState {
-            note: note.to_string(),
-            ..store.load().unwrap_or_default()
-        });
-        if let Some(ui) = weak.upgrade() {
-            ui.set_status(match result {
-                Ok(()) => "Saved".into(),
-                Err(error) => format!("Could not save: {error}").into(),
-            });
-        }
-    });
     Ok(ui)
 }
 
@@ -65,6 +56,33 @@ pub fn build_window_with(
 #[cfg(not(any(target_os = "android", target_os = "ios", target_arch = "wasm32")))]
 fn default_recorder() -> impl Recorder + 'static {
     meeting_scribe_audio::CpalRecorder::new()
+}
+
+/// The speakers for this platform.
+#[cfg(not(any(target_os = "android", target_os = "ios", target_arch = "wasm32")))]
+fn default_player() -> impl Player + 'static {
+    meeting_scribe_audio::CpalPlayer::new()
+}
+
+/// Android and iOS have no audio output plumbing yet either.
+#[cfg(any(target_os = "android", target_os = "ios"))]
+fn default_player() -> impl Player + 'static {
+    struct Unavailable;
+    impl Player for Unavailable {
+        fn play(&mut self, _: &std::path::Path) -> Result<(), meeting_scribe_core::PlayerError> {
+            Err(meeting_scribe_core::PlayerError::Failed(
+                "playback is not available on this platform yet".into(),
+            ))
+        }
+        fn stop(&mut self) {}
+        fn is_playing(&self) -> bool {
+            false
+        }
+        fn position(&self) -> std::time::Duration {
+            std::time::Duration::ZERO
+        }
+    }
+    Unavailable
 }
 
 /// Android and iOS need their own permission prompt and audio plumbing, which does not exist yet.
